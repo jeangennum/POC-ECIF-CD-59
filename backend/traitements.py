@@ -57,6 +57,18 @@ def chemin_moteur():
     raise FileNotFoundError("Moteur geocodage_ban.py introuvable (variable GEOCODAGE_MOTEUR).")
 
 
+def env_moteur():
+    """Environnement du sous-processus moteur : sur Azure Functions, les dependances
+    (pandas...) sont dans .python_packages, ajoute au sys.path du worker mais pas
+    toujours a PYTHONPATH. On transmet donc le sys.path courant."""
+    env = dict(os.environ)
+    chemins = [p for p in sys.path if p and Path(p).is_dir()]
+    if env.get("PYTHONPATH"):
+        chemins.append(env["PYTHONPATH"])
+    env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(chemins))
+    return env
+
+
 def nom_sur(nom):
     """Nom de fichier sans chemin ni caractere exotique, extension conservee."""
     nom = Path(str(nom or "")).name
@@ -250,7 +262,7 @@ class Service:
             entree, sortie = Path(d) / nom, Path(d) / "analyse.json"
             entree.write_bytes(contenu)
             p = subprocess.run([sys.executable, str(chemin_moteur()), str(entree), "--analyse", str(sortie)],
-                               capture_output=True, text=True, timeout=300)
+                               capture_output=True, text=True, timeout=300, env=env_moteur())
             if p.returncode != 0 or not sortie.exists():
                 raise ErreurUtilisateur("Fichier illisible : " + derniere_erreur(p.stderr or p.stdout))
             return json.loads(sortie.read_text(encoding="utf-8"))
@@ -295,7 +307,7 @@ class Service:
                     cmd += [arg, o[cle]]
             journal = d / "sortie_moteur.txt"
             with journal.open("w", encoding="utf-8") as fj:
-                proc = subprocess.Popen(cmd, stdout=fj, stderr=subprocess.STDOUT, cwd=d)
+                proc = subprocess.Popen(cmd, stdout=fj, stderr=subprocess.STDOUT, cwd=d, env=env_moteur())
                 t0 = time.time()
                 while proc.poll() is None:
                     time.sleep(3)
