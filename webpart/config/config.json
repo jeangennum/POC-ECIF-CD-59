@@ -1,0 +1,18 @@
+{
+  "$schema": "https://developer.microsoft.com/json-schemas/spfx-build/config.2.0.schema.json",
+  "version": "2.0",
+  "bundles": {
+    "geocodage-ban-web-part": {
+      "components": [
+        {
+          "entrypoint": "./lib/webparts/geocodageBan/GeocodageBanWebPart.js",
+          "manifest": "./src/webparts/geocodageBan/GeocodageBanWebPart.manifest.json"
+        }
+      ]
+    }
+  },
+  "externals": {},
+  "localizedResources": {
+    "GeocodageBanWebPartStrings": "lib/webparts/geocodageBan/loc/{locale}.js"
+  }
+}

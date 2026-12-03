@@ -13,3 +13,4 @@ webpart/sharepoint/solution/
 *.sppkg
 donnees_locales/
 Resultats_geocodage/
+webpart/harnais/app.js

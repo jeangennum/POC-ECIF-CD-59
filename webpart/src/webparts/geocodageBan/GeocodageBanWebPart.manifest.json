@@ -1,0 +1,28 @@
+{
+  "$schema": "https://developer.microsoft.com/json-schemas/spfx/client-side-web-part-manifest.schema.json",
+  "id": "2365b835-c7e8-4ce6-aa2b-fc4c35a7a08a",
+  "alias": "GeocodageBanWebPart",
+  "componentType": "WebPart",
+  "version": "*",
+  "manifestVersion": 2,
+  "requiresCustomScript": false,
+  "supportedHosts": ["SharePointWebPart", "SharePointFullPage", "TeamsTab"],
+  "supportsThemeVariants": false,
+  "preconfiguredEntries": [{
+    "groupId": "5c03119e-3074-46fd-976b-c60198311f70",
+    "group": { "default": "Advanced" },
+    "title": { "default": "Géocodage BAN", "fr-FR": "Géocodage BAN" },
+    "description": {
+      "default": "Glisser-déposer un fichier Excel d'adresses : géocodage BAN, statistiques, reprise IA, export SIG.",
+      "fr-FR": "Glisser-déposer un fichier Excel d'adresses : géocodage BAN, statistiques, reprise IA, export SIG."
+    },
+    "officeFabricIconFontName": "MapPin",
+    "properties": {
+      "urlApi": "",
+      "ressourceApi": "",
+      "dossierResultats": "",
+      "iaDisponible": true,
+      "qpvDisponible": false
+    }
+  }]
+}

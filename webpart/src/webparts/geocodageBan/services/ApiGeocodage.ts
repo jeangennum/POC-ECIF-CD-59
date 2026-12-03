@@ -1,0 +1,161 @@
+/**
+ * Client de l'API de géocodage (backend Azure Functions).
+ *
+ * Indépendant de SharePoint : la web part lui fournit un `Requeteur` basé sur
+ * AadHttpClient (jeton Entra ID), le harnais de test local un simple fetch.
+ */
+
+export type Requeteur = (url: string, init: RequestInit) => Promise<Response>;
+
+export interface IColonnesDetectees {
+  adresse: string[];
+  code_postal: string | null;
+  code_insee: string | null;
+  commune: string | null;
+}
+
+export interface IOngletAnalyse {
+  onglet: string;
+  ligne_entete: number;
+  lignes: number;
+  colonnes: string[];
+  detection: IColonnesDetectees;
+  notes: string[];
+  apercu: Array<Record<string, string>>;
+}
+
+export interface IAnalyse {
+  fichier: string;
+  onglets: IOngletAnalyse[];
+  ignores: Array<{ onglet: string; raison: string }>;
+}
+
+export interface IOptionsTraitement {
+  ia: boolean;
+  qpv: boolean;
+  feuille?: string;
+  colonnes?: Partial<IColonnesDetectees>;
+}
+
+export interface ILigneARelire {
+  onglet?: string;
+  ligne_excel?: number;
+  statut: string;
+  adresse_initiale: string;
+  adresse_geocodee?: string | null;
+  motif?: string;
+  proposition_ia?: string | null;
+  confiance_ia?: string | null;
+  explication_ia?: string | null;
+  longitude_wgs84?: number | null;
+  latitude_wgs84?: number | null;
+}
+
+export interface ISynthese {
+  fichier: string;
+  date: string;
+  lignes: number;
+  reprise_ia: boolean;
+  qpv: boolean;
+  par_statut: Array<{ statut: string; lignes: number; pourcentage: number }>;
+  par_onglet: Array<Record<string, string | number>>;
+  motifs: Array<{ statut: string; motif: string; lignes: number }>;
+  qpv_situation?: Record<string, number>;
+  a_relire: ILigneARelire[];
+  fichiers: { excel: string; csv_norme: string; geojson: string; csv: string[] };
+}
+
+export type Statut = 'en_attente' | 'en_cours' | 'termine' | 'erreur';
+
+export interface IEtat {
+  id: string;
+  fichier: string;
+  statut: Statut;
+  cree_le: string;
+  termine_le?: string;
+  options: Record<string, unknown>;
+  avancement?: { pourcentage: number; etape: string; onglet?: string; reste_s?: number | null };
+  resume?: Record<string, number>;
+  erreur?: string;
+  synthese?: ISynthese;
+}
+
+export class ErreurApi extends Error {
+  public constructor(message: string, public readonly statut: number) {
+    super(message);
+  }
+}
+
+export class ApiGeocodage {
+  public constructor(private readonly base: string, private readonly requeteur: Requeteur) {
+    this.base = base.replace(/\/+$/, '');
+  }
+
+  private async appel<T>(chemin: string, init: RequestInit = {}): Promise<T> {
+    let rep: Response;
+    try {
+      rep = await this.requeteur(`${this.base}${chemin}`, init);
+    } catch (e) {
+      throw new ErreurApi(`Service de géocodage injoignable (${(e as Error).message}).`, 0);
+    }
+    if (rep.status === 204) {
+      return undefined as unknown as T;
+    }
+    let corps: { erreur?: string } | undefined;
+    try {
+      corps = await rep.json();
+    } catch {
+      corps = undefined;
+    }
+    if (!rep.ok) {
+      const message = corps?.erreur
+        ?? (rep.status === 401 || rep.status === 403
+          ? "Accès refusé au service de géocodage : l'autorisation d'API n'a peut-être pas été approuvée par l'administrateur."
+          : `Erreur du service de géocodage (${rep.status}).`);
+      throw new ErreurApi(message, rep.status);
+    }
+    return corps as T;
+  }
+
+  private static async envoi(fichier: File, options?: IOptionsTraitement): Promise<RequestInit> {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/octet-stream',
+      'X-Nom-Fichier': encodeURIComponent(fichier.name)
+    };
+    if (options) {
+      headers['X-Options'] = encodeURIComponent(JSON.stringify(options));
+    }
+    return { method: 'POST', headers, body: await fichier.arrayBuffer() };
+  }
+
+  public async analyser(fichier: File): Promise<IAnalyse> {
+    return this.appel<IAnalyse>('/api/analyse', await ApiGeocodage.envoi(fichier));
+  }
+
+  public async lancer(fichier: File, options: IOptionsTraitement): Promise<string> {
+    const r = await this.appel<{ id: string }>('/api/traitements', await ApiGeocodage.envoi(fichier, options));
+    return r.id;
+  }
+
+  public etat(id: string): Promise<IEtat> {
+    return this.appel<IEtat>(`/api/traitements/${id}`, { method: 'GET' });
+  }
+
+  public async historique(): Promise<IEtat[]> {
+    const r = await this.appel<{ traitements: IEtat[] }>('/api/traitements', { method: 'GET' });
+    return r.traitements;
+  }
+
+  public supprimer(id: string): Promise<void> {
+    return this.appel<void>(`/api/traitements/${id}`, { method: 'DELETE' });
+  }
+
+  public async telecharger(id: string, nom: string): Promise<Blob> {
+    const rep = await this.requeteur(`${this.base}/api/traitements/${id}/fichiers/${encodeURIComponent(nom)}`,
+      { method: 'GET' });
+    if (!rep.ok) {
+      throw new ErreurApi(`Téléchargement impossible (${rep.status}).`, rep.status);
+    }
+    return rep.blob();
+  }
+}
