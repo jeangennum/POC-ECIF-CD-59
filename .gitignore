@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+.venv/
+local.settings.json
+.env
+node_modules/
+webpart/lib/
+webpart/lib-*/
+webpart/dist/
+webpart/temp/
+webpart/release/
+webpart/sharepoint/solution/
+*.sppkg
+donnees_locales/
+Resultats_geocodage/
