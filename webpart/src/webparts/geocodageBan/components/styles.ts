@@ -70,5 +70,11 @@ export const styles = mergeStyleSets({
   legende: { display: 'flex', flexWrap: 'wrap', gap: '4px 16px', fontSize: 12, color: TEXTE_2, margin: '0 0 8px' },
   legendeItem: { display: 'flex', alignItems: 'center', gap: 6 },
   actions: { display: 'flex', flexWrap: 'wrap', gap: 8, margin: '8px 0 16px' },
-  section: { margin: '20px 0 8px', fontWeight: 600 }
+  section: { margin: '20px 0 8px', fontWeight: 600 },
+  viabilite: { display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 92, fontVariantNumeric: 'tabular-nums' },
+  jauge: {
+    width: 44, height: 6, borderRadius: 3, background: BORD, overflow: 'hidden', display: 'inline-block',
+    selectors: { '> span': { display: 'block', height: '100%', borderRadius: 3 } }
+  },
+  proposition: { display: 'flex', gap: 8, alignItems: 'baseline', padding: '2px 0' }
 });

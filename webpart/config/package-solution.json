@@ -3,7 +3,7 @@
   "solution": {
     "name": "geocodage-ban-cd59",
     "id": "d7698447-93ed-42ee-8ced-a72c308d5936",
-    "version": "1.0.1.0",
+    "version": "1.0.2.0",
     "includeClientSideAssets": true,
     "skipFeatureDeployment": true,
     "developer": {
@@ -29,7 +29,7 @@
         "title": "Geocodage BAN",
         "description": "Active la web part Geocodage BAN.",
         "id": "15bdbda3-0e42-47a9-aab1-21c7e0b8ac7e",
-        "version": "1.0.1.0"
+        "version": "1.0.2.0"
       }
     ],
     "webApiPermissionRequests": [

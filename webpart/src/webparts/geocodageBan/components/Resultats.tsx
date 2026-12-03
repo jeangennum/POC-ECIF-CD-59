@@ -32,6 +32,23 @@ function telechargerBlob(blob: Blob, nom: string): void {
   window.setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
 
+/** Taux de viabilité d'une proposition IA : nombre + jauge, libellé du niveau (jamais la couleur seule). */
+function Viabilite({ valeur, seuils }: { valeur: number; seuils: { appliquee: number; suggestion: number } }): React.ReactElement {
+  const niveau = valeur >= seuils.appliquee ? 'élevée' : valeur >= seuils.suggestion ? 'moyenne' : 'faible';
+  const couleur = valeur >= seuils.appliquee ? '#257de0' : valeur >= seuils.suggestion ? '#f2a600' : '#8a8886';
+  return (
+    <span className={styles.viabilite} title={`Viabilité ${niveau} : ${valeur} %`}>
+      <span className={styles.jauge}><span style={{ width: `${valeur}%`, background: couleur }} /></span>
+      <strong>{valeur} %</strong>
+    </span>
+  );
+}
+
+function nombreOuRien(v: unknown): number | undefined {
+  const n = typeof v === 'number' ? v : typeof v === 'string' && v !== '' ? Number(v) : NaN;
+  return isNaN(n) ? undefined : n;
+}
+
 /** Barre empilée : part de chaque statut dans le fichier (tooltip au survol, étiquettes directes ≥ 8 %). */
 function BarreStatuts({ synthese }: { synthese: ISynthese }): React.ReactElement {
   const [survol, setSurvol] = React.useState<{ statut: string; x: number } | undefined>();
@@ -114,7 +131,11 @@ export function Resultats(props: IResultatsProps): React.ReactElement {
     }
   };
 
-  const aRelire = synthese.a_relire.filter(l => filtre === 'tous' || l.statut === filtre);
+  const seuils = { appliquee: synthese.ia?.seuil_appliquee ?? 75, suggestion: synthese.ia?.seuil_suggestion ?? 40 };
+  const avecProposition = (l: ISynthese['a_relire'][number]): boolean =>
+    (nombreOuRien(l.viabilite_ia) ?? 0) >= seuils.suggestion;
+  const aRelire = synthese.a_relire.filter(l => filtre === 'tous' || l.statut === filtre ||
+    (filtre === '__ia' && avecProposition(l)));
   const statutsARelire = Array.from(new Set(synthese.a_relire.map(l => l.statut)));
 
   return (
@@ -161,6 +182,34 @@ export function Resultats(props: IResultatsProps): React.ReactElement {
         </>
       )}
 
+      {synthese.reprise_ia && synthese.ia && (
+        <>
+          <Text block className={styles.section}>Reprise par l&apos;IA des adresses non trouvées ou à vérifier</Text>
+          <div className={styles.tuiles}>
+            {[
+              { t: `Corrigées (viabilité ≥ ${synthese.ia.seuil_appliquee} %)`, v: synthese.ia.appliquees },
+              { t: 'Suggestions à trancher', v: synthese.ia.suggestions },
+              { t: 'Résultat actuel confirmé', v: synthese.ia.confirmations },
+              { t: 'Sans proposition viable', v: synthese.ia.sans_proposition }
+            ].map(x => (
+              <div key={x.t} className={styles.tuile}>
+                <span className={styles.tuileTitre}>{x.t}</span>
+                <span className={styles.tuileValeur}>{nombre(x.v)}</span>
+              </div>
+            ))}
+          </div>
+          {synthese.ia.indisponible > 0 && (
+            <MessageBar messageBarType={MessageBarType.warning}>
+              L&apos;IA n&apos;a pas pu être jointe : les résultats de la BAN sont conservés sans reprise.
+            </MessageBar>
+          )}
+          <Text block className={styles.discret}>
+            Le taux de viabilité combine le score de la BAN sur l&apos;adresse proposée, la ressemblance avec
+            l&apos;adresse saisie et la confiance de l&apos;IA. Les corrections restent à valider par un agent.
+          </Text>
+        </>
+      )}
+
       <Text block className={styles.section}>Fichiers de résultat</Text>
       {info && <MessageBar messageBarType={info.type} onDismiss={() => setInfo(undefined)}>{info.texte}</MessageBar>}
       <div className={styles.actions}>
@@ -183,7 +232,9 @@ export function Resultats(props: IResultatsProps): React.ReactElement {
             À relire ({nombre(synthese.a_relire.length)}{synthese.a_relire.length >= 500 ? ' premières' : ''} lignes)
           </Text>
           <Dropdown label="Afficher" selectedKey={filtre} className={styles.choixLarge}
-            options={[{ key: 'tous', text: 'Tous les statuts à relire' }, ...statutsARelire.map(s => ({ key: s, text: s }))]}
+            options={[{ key: 'tous', text: 'Tous les statuts à relire' },
+              ...(synthese.reprise_ia ? [{ key: '__ia', text: 'Avec une proposition de l’IA' }] : []),
+              ...statutsARelire.map(s => ({ key: s, text: s }))]}
             onChange={(_, o) => o && setFiltre(String(o.key))} />
           <div className={styles.defilement}>
             <table className={styles.tableau}>
@@ -193,7 +244,9 @@ export function Resultats(props: IResultatsProps): React.ReactElement {
               </caption>
               <thead>
                 <tr><th scope="col" className="nombre">Ligne</th><th scope="col">Statut</th><th scope="col">Adresse saisie</th>
-                  <th scope="col">Adresse retenue</th><th scope="col">Explication</th></tr>
+                  <th scope="col">Adresse retenue</th>
+                  {synthese.reprise_ia && <th scope="col">Propositions de l&apos;IA (viabilité)</th>}
+                  <th scope="col">Explication</th></tr>
               </thead>
               <tbody>
                 {aRelire.slice(0, 200).map((l, i) => (
@@ -204,7 +257,22 @@ export function Resultats(props: IResultatsProps): React.ReactElement {
                     </span></td>
                     <td>{l.adresse_initiale}</td>
                     <td>{l.adresse_geocodee || <span className={styles.discret}>—</span>}</td>
-                    <td className={styles.discret}>{l.explication_ia || l.motif}</td>
+                    {synthese.reprise_ia && (
+                      <td>
+                        {[[l.proposition_ia, l.viabilite_ia], [l.proposition_ia_2, l.viabilite_ia_2],
+                          [l.proposition_ia_3, l.viabilite_ia_3]]
+                          .map(([p, v], j) => ({ p: p as string | null | undefined, v: nombreOuRien(v), j }))
+                          .filter(x => x.p && x.v !== undefined)
+                          .map(x => (
+                            <div key={x.j} className={styles.proposition}>
+                              <Viabilite valeur={x.v as number} seuils={seuils} /><span>{x.p}</span>
+                            </div>
+                          ))}
+                        {!l.proposition_ia && <span className={styles.discret}>—</span>}
+                      </td>
+                    )}
+                    <td className={styles.discret}>{l.decision_ia ? <><strong>{l.decision_ia}</strong><br /></> : null}
+                      {l.explication_ia || l.motif}</td>
                   </tr>
                 ))}
               </tbody>

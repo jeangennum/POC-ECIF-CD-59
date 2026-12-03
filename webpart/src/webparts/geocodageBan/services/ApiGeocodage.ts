@@ -44,9 +44,14 @@ export interface ILigneARelire {
   adresse_initiale: string;
   adresse_geocodee?: string | null;
   motif?: string;
+  decision_ia?: string | null;
   proposition_ia?: string | null;
-  confiance_ia?: string | null;
+  viabilite_ia?: number | string | null;
   explication_ia?: string | null;
+  proposition_ia_2?: string | null;
+  viabilite_ia_2?: number | string | null;
+  proposition_ia_3?: string | null;
+  viabilite_ia_3?: number | string | null;
   longitude_wgs84?: number | null;
   latitude_wgs84?: number | null;
 }
@@ -61,6 +66,10 @@ export interface ISynthese {
   par_onglet: Array<Record<string, string | number>>;
   motifs: Array<{ statut: string; motif: string; lignes: number }>;
   qpv_situation?: Record<string, number>;
+  ia?: {
+    seuil_appliquee: number; seuil_suggestion: number; appliquees: number; suggestions: number;
+    confirmations: number; sans_proposition: number; indisponible: number;
+  };
   a_relire: ILigneARelire[];
   fichiers: { excel: string; csv_norme: string; geojson: string; csv: string[] };
 }

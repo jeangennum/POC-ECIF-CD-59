@@ -95,6 +95,14 @@ SEUIL_SIMILARITE_VOIE = 0.78
 # score plus faible reste "a l'adresse" mais marquee "a verifier".
 SEUIL_SCORE_MIN = 0.45
 SEUIL_SIMILARITE_MIN = 0.70
+# Reprise IA : taux de viabilite (0-100) d'une proposition confirmee par la BAN.
+#   >= SEUIL_IA_APPLIQUEE : la proposition remplace le resultat (statut "Corrige par IA", a valider) ;
+#   >= SEUIL_IA_SUGGESTION : proposee a l'agent sans toucher au resultat ;
+#   en dessous : ignoree.
+SEUIL_IA_APPLIQUEE = int(os.environ.get("GEOCODAGE_IA_SEUIL_APPLIQUEE", "75"))
+SEUIL_IA_SUGGESTION = int(os.environ.get("GEOCODAGE_IA_SEUIL_SUGGESTION", "40"))
+# Deux propositions a moins de ECART_IA_AMBIGU points : l'IA ne tranche pas seule.
+ECART_IA_AMBIGU = int(os.environ.get("GEOCODAGE_IA_ECART_AMBIGU", "10"))
 
 # Codes historiques / associes (repris du script d'origine).
 # Anciens codes INSEE (communes associees / fusionnees) -> code actuel (verifie BAN).
@@ -1755,9 +1763,13 @@ def est_final(best):
 def a_reprendre_ia(s, b):
     if s["hors_france"] or s["sans_commune"] or s["refus"] or not s.get("lignes_brutes"):
         return False
-    if b is None:
+    if b is None:                       # non localise
         return True
-    return b[0][1] in ("municipality", "locality") or b[0][2] != "fiable"
+    if b[0][2] != "fiable":             # a verifier
+        return True
+    # Rue saisie mais la BAN ne trouve que la commune (ou un lieu-dit) : adresse non
+    # trouvee en pratique. Un lieu-dit saisi et trouve comme tel n'est pas repris.
+    return b[0][1] == "municipality" or (b[0][1] == "locality" and bool(s["voie"]))
 
 
 def voies_connues(s, maxi=15):
@@ -1821,13 +1833,51 @@ def ressemblance_voie(saisie, proposee):
     return max(similarite(saisie, proposee), principal)
 
 
+COLONNES_IA = ["decision_ia", "proposition_ia", "viabilite_ia", "explication_ia",
+               "proposition_ia_2", "viabilite_ia_2", "explication_ia_2",
+               "proposition_ia_3", "viabilite_ia_3", "explication_ia_3"]
+
+
+def viabilite(s, prop, b):
+    """Taux de viabilite (0-100) d'une proposition IA apres controle BAN.
+
+    Combine : le score de la BAN sur l'adresse proposee, la ressemblance entre la voie
+    saisie et la voie trouvee (l'IA ne doit pas "deplacer" l'adresse), la confiance de
+    l'IA, et la precision obtenue par rapport a celle que l'adresse permettait."""
+    if not b:
+        return 0
+    (rang, prec, fiab, motif, sim), r, _ = b
+    if prec == "municipality":
+        return 0
+    voulu_num = bool(s["numero"]) or bool(txt(prop.get("numero")))
+    facteur = {"housenumber": 1.0,
+               "street": 0.85 if voulu_num else 1.0,
+               "locality": 0.95 if not (s["voie"] or txt(prop.get("voie"))) else 0.7}.get(prec, 0.5)
+    saisie = s["voie"] or s["lieu_dit"] or " ".join(s["lignes_brutes"])
+    trouve = r.get("voie") or r.get("label") or ""
+    ress = ressemblance_voie(saisie, trouve) if saisie and trouve else 0.5
+    score_ban = float(r.get("score") or 0)
+    conf = prop.get("confiance", 40) / 100
+    v = 100 * facteur * (0.35 * score_ban + 0.35 * ress + 0.30 * conf)
+    if fiab != "fiable":
+        v -= 5                              # la BAN elle-meme emet une reserve
+    if ress < 0.5:
+        v = min(v, SEUIL_IA_APPLIQUEE - 1)  # voie tres differente : jamais appliquee d'office
+    return max(0, min(100, int(round(v))))
+
+
 def passe_ia(uniques, resultats):
-    """Modifie `resultats` en place. Retourne {cle: infos IA pour la restitution}."""
+    """Reprise IA des adresses "a verifier" et "non localisees".
+
+    Pour chaque adresse, l'IA propose 1 a 3 restructurations ; chacune est renvoyee a la
+    BAN puis notee (taux de viabilite, 0-100). La meilleure est appliquee si elle atteint
+    SEUIL_IA_APPLIQUEE, sinon les propositions >= SEUIL_IA_SUGGESTION sont restituees a
+    l'agent. Modifie `resultats` en place ; retourne {cle: colonnes IA de restitution}."""
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import ia_reprise  # noqa: E402  (charge seulement si --ia)
 
     cibles = [k for k, s in uniques.items() if a_reprendre_ia(s, resultats[k])]
-    journal(f"Passe 6 (reprise IA) : {len(cibles)} adresses non localisees au numero de facon sure...")
+    journal(f"Passe 6 (reprise IA) : {len(cibles)} adresses a verifier ou non localisees...")
     if not cibles:
         return {}
     ids = {f"a{i}": k for i, k in enumerate(cibles)}
@@ -1845,55 +1895,75 @@ def passe_ia(uniques, resultats):
         props = ia_reprise.proposer(demandes, journal=journal)
     except Exception as exc:  # IA indisponible : le traitement continue sans elle.
         journal(f"  IA indisponible ({exc}) : passe 6 ignoree, resultats des passes 1 a 5 conserves.")
-        return {k: {"proposition_ia": "", "confiance_ia": "", "explication_ia": f"IA indisponible : {exc}"}
-                for k in ids.values()}
+        return {k: {"decision_ia": f"IA indisponible : {exc}"} for k in ids.values()}
     AVANCEMENT.maj("passe6", len(cibles) // 2, len(cibles), force=True)
 
-    def un(i):
+    def evaluer_propositions(i):
         c = props.get(i)
         if not c:
-            return i, None, None, None
-        if not c.get("exploitable") or not (txt(c.get("voie")) or txt(c.get("lieu_dit"))):
-            return i, c, None, None
-        b, s2, note = confirmer_proposition_ia(uniques[ids[i]], c)
-        return i, c, b, note
+            return i, None, []
+        s = uniques[ids[i]]
+        notees = []
+        for prop in c["propositions"]:
+            b, s2, note = confirmer_proposition_ia(s, prop)
+            notees.append((viabilite(s, prop, b), prop, b, note))
+        notees.sort(key=lambda x: -x[0])
+        return i, c, notees
 
-    infos, ameliores = {}, 0
+    infos = {}
+    nb = Counter()
     with ThreadPoolExecutor(NB_THREADS) as ex:
-        for i, c, b, note in ex.map(un, ids):
+        for i, c, notees in ex.map(evaluer_propositions, ids):
             k = ids[i]
             if not c:
                 continue
-            texte = " ".join(x for x in (txt(c.get("numero")), txt(c.get("voie")), txt(c.get("lieu_dit")),
-                                         txt(c.get("code_postal")), txt(c.get("commune"))) if x)
-            info = {"proposition_ia": texte if c.get("exploitable") else "adresse jugee inexploitable",
-                    "confiance_ia": c.get("confiance", ""), "explication_ia": txt(c.get("explication"))}
-            ancien = resultats[k][0][0] if resultats[k] else 0
-            s = uniques[k]
-            # Garde-fou : une voie tres differente de la saisie ("Rue de Paris" ->
-            # "Rue du Parc") n'est acceptee que si l'IA est sure d'elle.
-            ecart = ressemblance_voie(s["voie"], b[1].get("voie") or b[1].get("label")) if b and s["voie"] else 1.0
-            if b and b[0][1] != "municipality" and b[0][0] > ancien and \
-                    ecart < SEUIL_SIMILARITE_MIN and c.get("confiance") != "haute":
-                info["resultat_ia"] = (f"ecartee : voie trop differente de la saisie "
-                                       f"(ressemblance {ecart:.2f}) sans confiance haute")
+            info = {}
+            for n, (v, prop, b, note) in enumerate(notees[:3], 1):
+                texte = " ".join(x for x in (txt(prop.get("numero")), txt(prop.get("voie")),
+                                             txt(prop.get("lieu_dit")), txt(prop.get("code_postal")),
+                                             txt(prop.get("commune"))) if x)
+                trouve = b[1].get("label") if b else ""
+                sfx = "" if n == 1 else f"_{n}"
+                info[f"proposition_ia{sfx}"] = trouve or texte
+                info[f"viabilite_ia{sfx}"] = v
+                info[f"explication_ia{sfx}"] = txt(prop.get("explication")) + (
+                    "" if b else " (non trouvee par la BAN)") + (f" ; {note}" if note else "")
+            if not c["exploitable"]:
+                info["decision_ia"] = "adresse jugee inexploitable" + (
+                    f" : {c['explication']}" if c.get("explication") else "")
+                nb["inexploitable"] += 1
                 infos[k] = info
                 continue
-            if b and b[0][1] != "municipality" and b[0][0] > ancien:
+            v, prop, b, note = notees[0] if notees else (0, None, None, "")
+            ancien = resultats[k][0][0] if resultats[k] else 0
+            second = next((x for x in notees[1:] if x[2] and not (b and x[2][1].get("id") == b[1].get("id"))), None)
+            ambigu = bool(second and v >= SEUIL_IA_APPLIQUEE and v - second[0] < ECART_IA_AMBIGU)
+            if ambigu:
+                info["decision_ia"] = (f"ambigue : {v} % et {second[0]} % pour deux adresses differentes, "
+                                       f"resultat non modifie, a trancher par l'agent")
+                nb["suggestion"] += 1
+            elif b and v >= SEUIL_IA_APPLIQUEE and b[0][0] >= ancien and \
+                    not (resultats[k] and b[1].get("id") and b[1].get("id") == resultats[k][1].get("id")):
                 (rang, prec, fiab, motif, sim), r, _ = b
-                motif = (f"adresse corrigee par IA (confiance {c.get('confiance')}, ressemblance "
-                         f"avec la saisie {ecart:.2f}) : {texte} ; controle BAN : {motif}" +
-                         (f" ; {note}" if note else ""))
+                motif = (f"adresse corrigee par IA (viabilite {v} %, confiance IA {prop['confiance']} %) : "
+                         f"{r.get('label')} ; controle BAN : {motif}" + (f" ; {note}" if note else ""))
                 resultats[k] = ((rang, prec, "a verifier", motif, sim), r, "6-IA")
-                info["resultat_ia"] = "confirmee par la BAN"
-                ameliores += 1
-            elif c.get("exploitable"):
-                info["resultat_ia"] = "non confirmee par la BAN (resultat precedent conserve)"
+                info["decision_ia"] = f"appliquee (viabilite {v} %), a valider"
+                nb["appliquee"] += 1
+            elif b and v >= SEUIL_IA_APPLIQUEE:
+                info["decision_ia"] = f"confirme le resultat actuel (viabilite {v} %)"
+                nb["confirme"] += 1
+            elif v >= SEUIL_IA_SUGGESTION:
+                info["decision_ia"] = f"suggestion a valider (viabilite {v} %), resultat non modifie"
+                nb["suggestion"] += 1
             else:
-                info["resultat_ia"] = "sans objet"
+                info["decision_ia"] = "aucune proposition viable"
+                nb["aucune"] += 1
             infos[k] = info
     AVANCEMENT.maj("passe6", len(cibles), len(cibles), force=True)
-    journal(f"  -> {len(props)} propositions IA, {ameliores} confirmees par la BAN (a valider).")
+    journal(f"  -> {nb['appliquee']} appliquees, {nb['suggestion']} suggestions a valider, "
+            f"{nb['confirme']} confirmations, {nb['aucune']} sans proposition viable, "
+            f"{nb['inexploitable']} inexploitables.")
     return infos
 
 
@@ -2108,8 +2178,7 @@ def traiter(df, col_lignes, col_cp, col_insee, col_commune, max_lignes=None):
         }
         if REPRISE_IA:
             i = infos_ia.get(k, {})
-            ligne.update({"proposition_ia": i.get("proposition_ia", ""), "confiance_ia": i.get("confiance_ia", ""),
-                          "explication_ia": i.get("explication_ia", ""), "resultat_ia": i.get("resultat_ia", "")})
+            ligne.update({c: i.get(c, "") for c in COLONNES_IA})
         if b:
             (rang, precision, fiab, motif, sim), r, passe = b
             lon, lat = r.get("lon"), r.get("lat")
@@ -2309,9 +2378,22 @@ def ecrire(traites, dossier):
     # Lignes a relire dans la web part : corrections IA et "a verifier" (adresse seulement,
     # pas les autres colonnes du fichier).
     cols_revue = [c for c in ["onglet", "ligne_excel", "statut", "adresse_initiale", "adresse_geocodee", "motif",
-                              "proposition_ia", "confiance_ia", "explication_ia", "longitude_wgs84",
-                              "latitude_wgs84"] if c in tous.columns]
-    revue = tous[tous["statut"].isin(["Corrigé par IA", "À vérifier", "Non localisé"])][cols_revue].head(500)
+                              "decision_ia", "proposition_ia", "viabilite_ia", "explication_ia",
+                              "proposition_ia_2", "viabilite_ia_2", "proposition_ia_3", "viabilite_ia_3",
+                              "longitude_wgs84", "latitude_wgs84"] if c in tous.columns]
+    revue = tous[tous["statut"].isin(["Corrigé par IA", "À vérifier", "Non localisé"])][cols_revue]
+    if "viabilite_ia" in revue.columns:   # les propositions IA les plus solides d'abord
+        revue = revue.assign(_v=pd.to_numeric(revue["viabilite_ia"], errors="coerce").fillna(-1)) \
+                     .sort_values("_v", ascending=False, kind="stable").drop(columns="_v")
+    revue = revue.head(500)
+    if REPRISE_IA and "decision_ia" in tous.columns:
+        d = tous["decision_ia"].fillna("").astype(str)
+        resume["ia"] = {"seuil_appliquee": SEUIL_IA_APPLIQUEE, "seuil_suggestion": SEUIL_IA_SUGGESTION,
+                        "appliquees": int(d.str.startswith("appliquee").sum()),
+                        "suggestions": int(d.str.startswith(("suggestion", "ambigue")).sum()),
+                        "confirmations": int(d.str.startswith("confirme").sum()),
+                        "sans_proposition": int(d.str.startswith(("aucune", "adresse jugee")).sum()),
+                        "indisponible": int(d.str.startswith("IA indisponible").sum())}
     resume["a_relire"] = json.loads(revue.to_json(orient="records", force_ascii=False))
     (dossier / "synthese.json").write_text(json.dumps(resume, ensure_ascii=False, indent=1), encoding="utf-8")
     return xlsx, csvs, csv_norme, par_statut, par_onglet

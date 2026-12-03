@@ -15,6 +15,7 @@ RACINE = Path(__file__).resolve().parents[1]
 MOTEUR = RACINE / "moteur"
 sys.path.insert(0, str(MOTEUR))
 
+import geocodage_ban as gb  # noqa: E402
 import ia_reprise  # noqa: E402
 import qpv  # noqa: E402
 
@@ -93,10 +94,11 @@ def test_ia_erreur_totale_remontee_erreur_partielle_toleree():
         appels.append(1)
         if lot[0]["id"] == "a0":
             raise ia_reprise.ErreurIA("quota")
-        return [{"id": a["id"], "exploitable": False} for a in lot]
+        return [{"id": a["id"], "exploitable": False, "propositions": []} for a in lot]
     sortie = ia_reprise.proposer([{"id": f"a{i}"} for i in range(40)], journal=lambda m: None,
                                  appel=un_sur_deux)
-    assert len(sortie) == 20 and len(appels) == 2
+    n = ia_reprise.TAILLE_LOT
+    assert len(sortie) == 40 - n and len(appels) == -(-40 // n)
 
 
 def test_ia_donnees_envoyees_limitees_a_l_adresse():
@@ -116,7 +118,32 @@ def test_simulation_corrige_une_faute_de_frappe():
                                   journal=lambda m: None)
     finally:
         os.environ.pop("GEOCODAGE_IA_FOURNISSEUR")
-    assert out["a0"]["voie"] == "Rue Georges Guynemer" and out["a0"]["numero"] == "305"
+    meilleure = out["a0"]["propositions"][0]
+    assert meilleure["voie"] == "Rue Georges Guynemer" and meilleure["numero"] == "305"
+    assert 0 <= meilleure["confiance"] <= 100
+
+
+def test_normalisation_des_propositions():
+    """Confiance bornee a 0-100, 3 propositions maximum, ancien format accepte."""
+    n = ia_reprise.normaliser({"id": "a", "exploitable": True, "explication": "", "propositions": [
+        {"voie": f"Rue {i}", "confiance": c} for i, c in enumerate([150, -3, "70", "haute"])]})
+    assert [p["confiance"] for p in n["propositions"]] == [100, 0, 70]
+    assert ia_reprise.normaliser({"id": "a", "exploitable": True, "voie": "Rue X",
+                                  "confiance": "moyenne"})["propositions"][0]["confiance"] == 65
+    assert not ia_reprise.normaliser({"id": "a", "exploitable": True, "propositions": []})["exploitable"]
+
+
+def test_viabilite():
+    """Taux de viabilite : faute de frappe confirmee haut, voie differente plafonnee."""
+    s = {"numero": "305", "voie": "RUE GUYEMER", "lieu_dit": "", "lignes_brutes": ["305 RUE GUYEMER"]}
+    r = {"score": 0.92, "voie": "Rue Georges Guynemer", "label": "305 Rue Georges Guynemer 59500 Douai"}
+    b = ((100, "housenumber", "fiable", "conforme", 0.9), r, "6-IA")
+    assert gb.viabilite(s, {"numero": "305", "voie": "Rue Georges Guynemer", "confiance": 90}, b) >= 85
+    s2 = {"numero": "12", "voie": "RUE DE PARIS", "lieu_dit": "", "lignes_brutes": ["12 RUE DE PARIS"]}
+    r2 = {"score": 0.9, "voie": "Rue Nationale", "label": "12 Rue Nationale 59000 Lille"}
+    b2 = ((100, "housenumber", "fiable", "conforme", 0.4), r2, "6-IA")
+    assert gb.viabilite(s2, {"numero": "12", "voie": "Rue Nationale", "confiance": 95}, b2) < gb.SEUIL_IA_APPLIQUEE
+    assert gb.viabilite(s, {"voie": "Rue X", "confiance": 90}, None) == 0
 
 
 # ------------------------------------------------------- bout en bout -------
@@ -155,6 +182,8 @@ def test_bout_en_bout_avec_ia_simulee_et_qpv(tmp_path):
     syn = json.loads((sortie / "synthese.json").read_text(encoding="utf-8"))
     statuts = {s["statut"]: s["lignes"] for s in syn["par_statut"]}
     assert sum(statuts.values()) == 20
+    assert syn["ia"]["appliquees"] >= 1 and syn["ia"]["seuil_appliquee"] == 75
+    assert all(0 <= (l.get("viabilite_ia") or 0) <= 100 for l in syn["a_relire"])
     assert statuts["Corrigé par IA"] >= 1          # Guyemer -> Georges Guynemer
     for nom in ("excel", "csv_norme", "geojson"):
         assert (sortie / syn["fichiers"][nom]).exists()

@@ -35,19 +35,21 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 
 MODELE_DEFAUT = "claude-opus-5-5"
-TAILLE_LOT = 20          # adresses par appel
+TAILLE_LOT = 15          # adresses par appel
 NB_APPELS_PARALLELES = 4
 MAX_ADRESSES = int(os.environ.get("GEOCODAGE_IA_MAX_ADRESSES", "2000"))  # garde-fou de cout
 
 SYSTEME = """Tu es un expert des adresses postales françaises (norme AFNOR NF Z10-011) \
 et de la Base Adresse Nationale (BAN). Un service du Département du Nord géocode des \
-fichiers d'adresses ; les adresses ci-dessous n'ont pas été trouvées au numéro par la BAN.
+fichiers d'adresses ; les adresses ci-dessous n'ont pas été trouvées de façon sûre par la BAN.
 
-Pour chaque adresse, propose la meilleure restructuration possible :
+Pour chaque adresse, propose de 1 à 3 restructurations possibles, de la plus probable à la \
+moins probable :
 - corrige les fautes de frappe et abréviations du nom de voie ("Guyemer" -> "Guynemer", \
 "Bd" -> "Boulevard", "Av Jean Jaures" -> "Avenue Jean Jaurès") ;
 - quand la liste "voies_ban" contient manifestement la même voie (faute de frappe, type de \
-voie différent, article manquant), reprends EXACTEMENT le libellé de cette liste ;
+voie différent, article manquant), reprends EXACTEMENT le libellé de cette liste ; préfère \
+toujours une voie de cette liste à une voie que tu supposes ;
 - sépare ce qui n'est pas la voie : nom de résidence, bâtiment, appartement, étage, tour, \
 nom d'équipement ("Centre social", "Mairie", "ZAE La Florentine") va dans "complement" ou \
 "lieu_dit" (lieu-dit, quartier, zone d'activité, résidence sans voie) ;
@@ -56,12 +58,36 @@ numéro de voie ;
 - garde le numéro du fichier ; n'invente JAMAIS un numéro absent de l'adresse d'origine ;
 - ne change la commune ou le code postal que s'ils sont manifestement incohérents avec \
 l'adresse (et explique pourquoi) ;
+- ne propose une 2e ou 3e restructuration que si elle est réellement plausible (autre voie \
+de voies_ban au nom proche, autre lecture de l'adresse) ; jamais de remplissage ;
 - si l'adresse est inexploitable (vide, "inconnue", "SDF", sans voie ni lieu identifiable), \
-mets exploitable=false.
+mets exploitable=false et aucune proposition.
 
-"confiance" : haute (correction évidente, voie présente dans voies_ban), moyenne \
-(correction probable), basse (supposition). "explication" : une phrase courte en français \
-destinée à l'agent qui validera. Réponds pour chaque identifiant reçu, sans en ajouter."""
+"confiance" : entier de 0 à 100, ta probabilité que la proposition désigne bien le lieu \
+voulu par l'auteur du fichier (95 : correction évidente d'une faute de frappe vers une voie \
+de voies_ban ; 70 : probable ; 40 : supposition). Sois calibré : les confiances des \
+propositions d'une même adresse ne dépassent pas 100 au total. "explication" : une phrase \
+courte en français destinée à l'agent qui validera. Réponds pour chaque identifiant reçu, \
+sans en ajouter."""
+
+NB_PROPOSITIONS = 3
+
+_PROPOSITION = {
+    "type": "object",
+    "properties": {
+        "numero": {"type": "string", "description": "numero de voie avec suffixe (12, 12 BIS), vide si absent"},
+        "voie": {"type": "string", "description": "type et nom de voie, vide si aucune voie"},
+        "lieu_dit": {"type": "string"},
+        "complement": {"type": "string"},
+        "code_postal": {"type": "string"},
+        "commune": {"type": "string"},
+        "confiance": {"type": "integer", "description": "0 a 100"},
+        "explication": {"type": "string"},
+    },
+    "required": ["numero", "voie", "lieu_dit", "complement", "code_postal", "commune", "confiance",
+                 "explication"],
+    "additionalProperties": False,
+}
 
 SCHEMA = {
     "type": "object",
@@ -73,17 +99,11 @@ SCHEMA = {
                 "properties": {
                     "id": {"type": "string"},
                     "exploitable": {"type": "boolean"},
-                    "numero": {"type": "string", "description": "numero de voie avec suffixe (12, 12 BIS), vide si absent"},
-                    "voie": {"type": "string", "description": "type et nom de voie, vide si aucune voie"},
-                    "lieu_dit": {"type": "string"},
-                    "complement": {"type": "string"},
-                    "code_postal": {"type": "string"},
-                    "commune": {"type": "string"},
-                    "confiance": {"type": "string", "enum": ["haute", "moyenne", "basse"]},
-                    "explication": {"type": "string"},
+                    "propositions": {"type": "array", "items": _PROPOSITION,
+                                     "description": "1 a 3 propositions, la plus probable d'abord"},
+                    "explication": {"type": "string", "description": "si inexploitable : pourquoi"},
                 },
-                "required": ["id", "exploitable", "numero", "voie", "lieu_dit", "complement",
-                             "code_postal", "commune", "confiance", "explication"],
+                "required": ["id", "exploitable", "propositions", "explication"],
                 "additionalProperties": False,
             },
         }
@@ -91,6 +111,28 @@ SCHEMA = {
     "required": ["corrections"],
     "additionalProperties": False,
 }
+
+
+def normaliser(c):
+    """Correction du modele -> {id, exploitable, explication, propositions[<=3]} avec des
+    confiances entieres bornees a [0, 100]. Accepte l'ancien format a une proposition."""
+    props = c.get("propositions")
+    if props is None and (c.get("voie") or c.get("lieu_dit")):
+        props = [c]
+    sortie = []
+    for p in (props or [])[:NB_PROPOSITIONS]:
+        if not isinstance(p, dict) or not (str(p.get("voie") or "").strip() or str(p.get("lieu_dit") or "").strip()):
+            continue
+        conf = p.get("confiance")
+        if isinstance(conf, str):
+            conf = {"haute": 90, "moyenne": 65, "basse": 40}.get(conf.lower(), conf)
+        try:
+            conf = max(0, min(100, int(round(float(conf)))))
+        except (TypeError, ValueError):
+            conf = 40
+        sortie.append({**p, "confiance": conf})
+    return {"id": c.get("id"), "exploitable": bool(c.get("exploitable")) and bool(sortie),
+            "explication": str(c.get("explication") or ""), "propositions": sortie}
 
 
 class ErreurIA(RuntimeError):
@@ -130,7 +172,7 @@ def client():
 
 
 def _appel_simulation(lot):
-    """Sans IA : choisit la voie BAN la plus ressemblante a une ligne d'adresse."""
+    """Sans IA : propose les voies BAN les plus ressemblantes a une ligne d'adresse."""
     import difflib
     import re
     import unicodedata
@@ -141,7 +183,7 @@ def _appel_simulation(lot):
 
     sortie = []
     for a in lot:
-        meilleur, score, numero = None, 0.0, ""
+        notes = {}
         for ligne in a.get("lignes") or []:
             m = re.match(r"\s*(\d+)\s*(BIS|TER)?\b", ligne, re.I)
             reste = n(ligne[m.end():] if m else ligne)
@@ -149,14 +191,16 @@ def _appel_simulation(lot):
                 r = max(difflib.SequenceMatcher(None, reste, n(v)).ratio(),
                         difflib.SequenceMatcher(None, (reste.split() or [""])[-1],
                                                 (n(v).split() or [""])[-1]).ratio() - 0.05)
-                if r > score:
-                    meilleur, score, numero = v, r, (m.group(0).strip() if m else "")
-        ok = meilleur is not None and score >= 0.75
-        sortie.append({"id": a["id"], "exploitable": ok, "numero": numero if ok else "",
-                       "voie": meilleur if ok else "", "lieu_dit": "", "complement": "",
-                       "code_postal": a.get("code_postal", ""), "commune": a.get("commune", ""),
-                       "confiance": "basse",
-                       "explication": f"[simulation] voie BAN la plus proche (ressemblance {score:.2f})"})
+                if r > notes.get(v, (0, ""))[0]:
+                    notes[v] = (r, m.group(0).strip() if m else "")
+        retenues = [(v, r, num) for v, (r, num) in sorted(notes.items(), key=lambda x: -x[1][0]) if r >= 0.6][:3]
+        sortie.append({"id": a["id"], "exploitable": bool(retenues), "explication": "" if retenues else
+                       "[simulation] aucune voie BAN ressemblante",
+                       "propositions": [{"numero": num, "voie": v, "lieu_dit": "", "complement": "",
+                                         "code_postal": a.get("code_postal", ""), "commune": a.get("commune", ""),
+                                         "confiance": int(r * 100),
+                                         "explication": f"[simulation] voie BAN proche (ressemblance {r:.2f})"}
+                                        for v, r, num in retenues]})
     return sortie
 
 
@@ -224,7 +268,7 @@ def proposer(adresses, journal=print, appel=None):
         for corrections in ex.map(un, lots):
             for c in corrections:
                 if isinstance(c, dict) and c.get("id") in ids_valides:
-                    sortie[c["id"]] = c
+                    sortie[c["id"]] = normaliser(c)
     if erreurs:
         journal(f"  IA : {len(erreurs)} lot(s) en echec ; premiere erreur : {erreurs[0]}")
         if len(erreurs) == len(lots):
