@@ -16,3 +16,4 @@ Resultats_geocodage/
 webpart/harnais/app.js
 livrables/*.zip
 livrables/*.bundle
+dist/

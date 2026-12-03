@@ -194,6 +194,8 @@ class Service:
     def __init__(self, stockage, qpv_geojson=None):
         self.s = stockage
         qpv = qpv_geojson or os.environ.get("GEOCODAGE_QPV_GEOJSON")
+        if qpv and not Path(qpv).is_absolute() and not Path(qpv).exists():
+            qpv = Path(__file__).resolve().parent / qpv   # chemin relatif au package deploye
         self.qpv = str(Path(qpv).resolve()) if qpv else None
         self.verrou = threading.Lock()
 
@@ -247,7 +249,7 @@ class Service:
         with tempfile.TemporaryDirectory(prefix="geoc_") as d:
             entree, sortie = Path(d) / nom, Path(d) / "analyse.json"
             entree.write_bytes(contenu)
-            p = subprocess.run([sys.executable, "-I", str(chemin_moteur()), str(entree), "--analyse", str(sortie)],
+            p = subprocess.run([sys.executable, str(chemin_moteur()), str(entree), "--analyse", str(sortie)],
                                capture_output=True, text=True, timeout=300)
             if p.returncode != 0 or not sortie.exists():
                 raise ErreurUtilisateur("Fichier illisible : " + derniere_erreur(p.stderr or p.stdout))
@@ -277,7 +279,7 @@ class Service:
             d = Path(d)
             entree, sortie, avancement = d / etat["fichier"], d / "resultats", d / "avancement.json"
             entree.write_bytes(self.s.lire(self._cle(tid, f"entree/{etat['fichier']}")))
-            cmd = [sys.executable, "-I", str(chemin_moteur()), str(entree), "--sortie", str(sortie),
+            cmd = [sys.executable, str(chemin_moteur()), str(entree), "--sortie", str(sortie),
                    "--progression", str(avancement)]
             if o.get("ia"):
                 cmd.append("--ia")

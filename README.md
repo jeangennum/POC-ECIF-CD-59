@@ -31,6 +31,8 @@ Ouvrir ensuite <http://127.0.0.1:7071/>.
 
 ## Déploiement
 
+Tout le déploiement Azure est scripté : renseigner les variables en tête de `deploiement/deployer_azure.sh`, puis lancer `bash deploiement/deployer_azure.sh` (Azure Cloud Shell conseillé). Détail des étapes :
+
 1. **Inscription d'application Entra ID** « geocodage-ban-api » :
    - dans *Exposer une API*, ajouter la portée `user_impersonation` ;
    - autoriser l'application cliente *SharePoint Online Web Client Extensibility*.
