@@ -194,3 +194,82 @@ def test_bout_en_bout_avec_ia_simulee_et_qpv(tmp_path):
     assert "qpv_situation" in res.columns
     gj = json.loads((sortie / syn["fichiers"]["geojson"]).read_text(encoding="utf-8"))
     assert 12 <= len(gj["features"]) <= 16 and gj["features"][0]["geometry"]["type"] == "Point"
+
+
+# ------------------------------------------------ agent Copilot Studio -------
+
+def _faux_directline(secret_attendu="s3cret", repondre=True):
+    """Serveur Direct Line minimal : accueil puis reponse JSON (comme un prompt Copilot Studio)."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    etat = {"recu": None}
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _json(self, code, obj):
+            b = json.dumps(obj).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+
+        def _autorise(self):
+            if self.headers.get("Authorization") != f"Bearer {secret_attendu}":
+                self._json(403, {"error": {"code": "BadArgument"}})
+                return False
+            return True
+
+        def do_POST(self):
+            if not self._autorise():
+                return
+            corps = json.loads(self.rfile.read(int(self.headers["Content-Length"])) or b"{}")
+            if self.path == "/v3/directline/conversations":
+                return self._json(201, {"conversationId": "c1"})
+            etat["recu"] = corps
+            self._json(200, {"id": "c1|0001"})
+
+        def do_GET(self):
+            if not self._autorise():
+                return
+            acts = [{"type": "message", "from": {"id": "bot"}, "text": "Bonjour, je suis l'agent adresses."}]
+            if etat["recu"] and repondre:
+                lot = json.loads(etat["recu"]["text"])["adresses"]
+                rep = {"corrections": [{"id": a["id"], "exploitable": True, "explication": "", "propositions": [
+                    {"numero": "305", "voie": "Rue Georges Guynemer", "lieu_dit": "", "complement": "",
+                     "code_postal": "59500", "commune": "DOUAI", "confiance": 92,
+                     "explication": "faute de frappe"}]} for a in lot]}
+                acts.append({"type": "message", "from": {"id": "bot"},
+                             "text": "```json\n" + json.dumps(rep, ensure_ascii=False) + "\n```"})
+            self._json(200, {"activities": acts, "watermark": "2"})
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, f"http://127.0.0.1:{srv.server_address[1]}/v3/directline", etat
+
+
+def test_copilot_studio_direct_line():
+    srv, base, etat = _faux_directline()
+    try:
+        lot = [{"id": "a0", "lignes": ["305 Rue Guyemer"], "code_postal": "59500", "commune": "DOUAI",
+                "voies_ban": ["Rue Georges Guynemer"]}]
+        out = ia_reprise._appel_copilot(lot, base=base, secret="s3cret", delai=10, pause=0.05)
+        assert out[0]["propositions"][0]["voie"] == "Rue Georges Guynemer"
+        # Seuls les champs d'adresse partent vers l'agent.
+        assert set(json.loads(etat["recu"]["text"])["adresses"][0]) <= {
+            "id", "lignes", "code_postal", "commune", "resultat_actuel", "voies_ban"}
+        with pytest.raises(ia_reprise.ErreurIA, match="secret Direct Line refuse"):
+            ia_reprise._appel_copilot(lot, base=base, secret="mauvais", delai=5, pause=0.05)
+    finally:
+        srv.shutdown()
+
+
+def test_copilot_studio_sans_reponse_json():
+    srv, base, _ = _faux_directline(repondre=False)
+    try:
+        with pytest.raises(ia_reprise.ErreurIA, match="pas de reponse JSON"):
+            ia_reprise._appel_copilot([{"id": "a0"}], base=base, secret="s3cret", delai=1, pause=0.05)
+    finally:
+        srv.shutdown()

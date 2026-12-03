@@ -22,6 +22,11 @@ Fournisseurs (variable GEOCODAGE_IA_FOURNISSEUR) :
               ANTHROPIC_FOUNDRY_API_KEY, ou identite managee Entra ID si
               aucune cle n'est fournie (azure-identity).
   anthropic : API Claude directe (ANTHROPIC_API_KEY).
+  copilotstudio : agent Copilot Studio du tenant Microsoft 365, appele par le
+              canal Direct Line (service a service). COPILOT_DIRECTLINE_SECRET
+              (Parametres > Securite > Securite du canal web) et
+              COPILOT_DIRECTLINE_URL (defaut : point de terminaison Europe).
+              Voir docs/AGENT_COPILOT_STUDIO.md.
   simulation: AUCUN modele : rapprochement textuel avec les voies BAN. Pour les
               tests et la demo locale uniquement (explications prefixees
               "[simulation]").
@@ -38,6 +43,9 @@ MODELE_DEFAUT = "claude-opus-5-5"
 TAILLE_LOT = 15          # adresses par appel
 NB_APPELS_PARALLELES = 4
 MAX_ADRESSES = int(os.environ.get("GEOCODAGE_IA_MAX_ADRESSES", "2000"))  # garde-fou de cout
+DIRECTLINE_DEFAUT = "https://europe.directline.botframework.com/v3/directline"
+TAILLE_LOT_COPILOT = int(os.environ.get("COPILOT_TAILLE_LOT", "5"))      # messages courts
+DELAI_COPILOT_S = int(os.environ.get("COPILOT_DELAI_S", "120"))
 
 SYSTEME = """Tu es un expert des adresses postales françaises (norme AFNOR NF Z10-011) \
 et de la Base Adresse Nationale (BAN). Un service du Département du Nord géocode des \
@@ -246,14 +254,91 @@ def _appel(lot):
         raise ErreurIA(f"reponse IA illisible : {exc}") from exc
 
 
+def _json_de_texte(texte):
+    """Extrait l'objet JSON d'une reponse d'agent (eventuellement entouree de ```json)."""
+    texte = (texte or "").strip()
+    if texte.startswith("```"):
+        texte = texte.strip("`")
+        texte = texte[texte.find("{"):] if "{" in texte else texte
+    debut, fin = texte.find("{"), texte.rfind("}")
+    if debut < 0 or fin <= debut:
+        raise ValueError("pas d'objet JSON")
+    return json.loads(texte[debut:fin + 1])
+
+
+def _appel_copilot(lot, base=None, secret=None, delai=None, pause=1.5):
+    """Un lot envoye a l'agent Copilot Studio par Direct Line (REST v3).
+
+    Une conversation par lot : l'agent recoit {"adresses": [...]} en texte et
+    repond par un message contenant {"corrections": [...]} (prompt a sortie JSON).
+    Le secret Direct Line s'utilise directement depuis le serveur (service a
+    service) ; il ne doit jamais etre expose a un navigateur."""
+    import time
+    import urllib.error
+    import urllib.request
+
+    base = (base or os.environ.get("COPILOT_DIRECTLINE_URL") or DIRECTLINE_DEFAUT).rstrip("/")
+    secret = secret or os.environ.get("COPILOT_DIRECTLINE_SECRET")
+    if not secret:
+        raise ErreurIA("COPILOT_DIRECTLINE_SECRET absent (secret Direct Line de l'agent Copilot Studio)")
+    delai = delai or DELAI_COPILOT_S
+
+    def req(methode, chemin, corps=None):
+        r = urllib.request.Request(base + chemin, method=methode,
+                                   data=json.dumps(corps).encode() if corps is not None else None,
+                                   headers={"Authorization": f"Bearer {secret}",
+                                            "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(r, timeout=30) as rep:
+                brut = rep.read()
+                return json.loads(brut) if brut else {}
+        except urllib.error.HTTPError as exc:
+            if exc.code in (401, 403):
+                raise ErreurIA("secret Direct Line refuse par Copilot Studio (verifier le secret et "
+                               "la securite du canal web)") from exc
+            raise ErreurIA(f"erreur Direct Line ({exc.code})") from exc
+        except (urllib.error.URLError, TimeoutError) as exc:
+            raise ErreurIA(f"Copilot Studio injoignable : {exc}") from exc
+
+    conv = req("POST", "/conversations", {})
+    cid = conv.get("conversationId")
+    if not cid:
+        raise ErreurIA("Direct Line n'a pas ouvert de conversation")
+    message = json.dumps({"adresses": lot}, ensure_ascii=False, separators=(",", ":"))
+    req("POST", f"/conversations/{cid}/activities",
+        {"type": "message", "from": {"id": "geocodage-cd59", "name": "Service geocodage"},
+         "locale": "fr-FR", "text": message})
+    watermark, fin = None, time.monotonic() + delai
+    while time.monotonic() < fin:
+        time.sleep(pause)
+        q = f"/conversations/{cid}/activities" + (f"?watermark={watermark}" if watermark else "")
+        rep = req("GET", q)
+        watermark = rep.get("watermark", watermark)
+        for act in rep.get("activities", []):
+            if act.get("type") != "message" or (act.get("from") or {}).get("id") == "geocodage-cd59":
+                continue
+            try:
+                obj = _json_de_texte(act.get("text"))
+            except (ValueError, json.JSONDecodeError):
+                continue                    # message d'accueil, texte libre... : on attend la suite
+            if isinstance(obj, dict) and isinstance(obj.get("corrections"), list):
+                return obj["corrections"]
+    raise ErreurIA(f"pas de reponse JSON de l'agent Copilot Studio en {delai} s")
+
+
 def proposer(adresses, journal=print, appel=None):
     """adresses : liste de dict {id, lignes, code_postal, commune, motif_echec, voies_ban}.
     Retourne {id: correction}. `appel` permet d'injecter un faux modele (tests)."""
-    appel = appel or (_appel_simulation if fournisseur() == "simulation" else _appel)
+    taille = TAILLE_LOT
+    if appel is None:
+        f = fournisseur()
+        appel = {"simulation": _appel_simulation, "copilotstudio": _appel_copilot}.get(f, _appel)
+        if f == "copilotstudio":
+            taille = TAILLE_LOT_COPILOT
     if len(adresses) > MAX_ADRESSES:
         journal(f"  IA : {len(adresses)} adresses, limite a {MAX_ADRESSES} (GEOCODAGE_IA_MAX_ADRESSES).")
         adresses = adresses[:MAX_ADRESSES]
-    lots = [adresses[i:i + TAILLE_LOT] for i in range(0, len(adresses), TAILLE_LOT)]
+    lots = [adresses[i:i + taille] for i in range(0, len(adresses), taille)]
     ids_valides = {a["id"] for a in adresses}
     sortie, erreurs = {}, []
 
