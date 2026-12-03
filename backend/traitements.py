@@ -104,7 +104,7 @@ def options_valides(options):
 
 class StockageLocal:
     def __init__(self, dossier):
-        self.racine = Path(dossier)
+        self.racine = Path(dossier).resolve()
         self.racine.mkdir(parents=True, exist_ok=True)
 
     def _p(self, cle):
@@ -193,7 +193,8 @@ def stockage_par_defaut():
 class Service:
     def __init__(self, stockage, qpv_geojson=None):
         self.s = stockage
-        self.qpv = qpv_geojson or os.environ.get("GEOCODAGE_QPV_GEOJSON")
+        qpv = qpv_geojson or os.environ.get("GEOCODAGE_QPV_GEOJSON")
+        self.qpv = str(Path(qpv).resolve()) if qpv else None
         self.verrou = threading.Lock()
 
     # ---- etat ----------------------------------------------------------------

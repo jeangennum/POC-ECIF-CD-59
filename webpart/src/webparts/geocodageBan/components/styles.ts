@@ -45,8 +45,8 @@ export const styles = mergeStyleSets({
   },
   legendeTableau: { textAlign: 'left', color: TEXTE_2, padding: '0 0 6px', fontSize: 13 },
   // --- Résultats ---
-  entete: { display: 'flex', alignItems: 'baseline', gap: 16, flexWrap: 'wrap', margin: '4px 0 16px' },
-  heros: { fontSize: 44, fontWeight: 600, lineHeight: 1, fontVariantNumeric: 'tabular-nums' },
+  entete: { display: 'flex', alignItems: 'baseline', gap: 16, flexWrap: 'wrap', margin: '28px 0 16px' },
+  heros: { fontSize: 44, fontWeight: 600, lineHeight: 1.15, fontVariantNumeric: 'tabular-nums' },
   tuiles: { display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(160px, 1fr))', gap: 12, margin: '16px 0' },
   tuile: {
     border: `1px solid ${BORD}`, borderRadius: 8, padding: '10px 12px', background: '#fff',

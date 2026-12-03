@@ -189,7 +189,7 @@ export default function GeocodageBan(props: IGeocodageBanProps): React.ReactElem
 
   return (
     <section className={styles.racine}>
-      <Text as="h2" variant="xLarge" className={styles.titre}>Géocodage d&apos;un fichier d&apos;adresses (BAN)</Text>
+      <Text block as="h2" variant="xLarge" className={styles.titre}>Géocodage d&apos;un fichier d&apos;adresses (BAN)</Text>
       {erreur && (
         <MessageBar messageBarType={MessageBarType.error} onDismiss={() => setErreur('')} isMultiline>
           {erreur}
