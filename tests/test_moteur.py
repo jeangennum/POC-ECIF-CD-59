@@ -1,0 +1,167 @@
+# -*- coding: utf-8 -*-
+"""Tests du moteur. Les tests marques `reseau` appellent la Geoplateforme IGN
+(lancer avec : pytest -m "not reseau" pour les ignorer hors connexion)."""
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+RACINE = Path(__file__).resolve().parents[1]
+MOTEUR = RACINE / "moteur"
+sys.path.insert(0, str(MOTEUR))
+
+import ia_reprise  # noqa: E402
+import qpv  # noqa: E402
+
+DONNEES = Path(__file__).parent / "donnees"
+
+
+# ---------------------------------------------------------------- QPV -------
+
+def _ref_carre(tmp_path):
+    """Un carre de 1 km de cote en Lambert 93, avec un trou au centre."""
+    ext = [[700000, 7000000], [701000, 7000000], [701000, 7001000], [700000, 7001000], [700000, 7000000]]
+    trou = [[700400, 7000400], [700600, 7000400], [700600, 7000600], [700400, 7000600], [700400, 7000400]]
+    gj = {"type": "FeatureCollection", "features": [{
+        "type": "Feature", "properties": {"CODE_QP": "QN05999T", "LIB_QP": "Quartier test", "LIB_COM": "Ville"},
+        "geometry": {"type": "Polygon", "coordinates": [ext, trou]}}]}
+    f = tmp_path / "qpv.geojson"
+    f.write_text(json.dumps(gj), encoding="utf-8")
+    return qpv.ReferentielQPV(f, vers_lambert93=None)
+
+
+def test_qpv_dedans_dehors_trou(tmp_path):
+    ref = _ref_carre(tmp_path)
+    assert ref.localiser(700100, 7000100)[3] == 0                 # dans le quartier
+    assert ref.localiser(700500, 7000500)[3] == pytest.approx(100)  # dans le trou : 100 m du bord
+    code, nom, commune, d = ref.localiser(701300, 7000500)         # 300 m a l'est
+    assert (code, nom, commune, round(d)) == ("QN05999T", "Quartier test", "Ville", 300)
+    assert ref.localiser(701600, 7000500) is None                  # au-dela de 500 m
+
+
+def test_qpv_enrichir_ignore_les_communes(tmp_path):
+    ref = _ref_carre(tmp_path)
+    res = pd.DataFrame({"x_l93": [700100, 700100, ""], "y_l93": [7000100, 7000100, ""],
+                        "qualite_geocodage": ["à l'adresse", "à la commune", "non localisé"]})
+    qpv.enrichir(res, ref)
+    assert list(res["qpv_situation"]) == ["dans le QPV", "non calcule (localisation trop imprecise)", ""]
+
+
+def test_qpv_fichier_wgs84_reel():
+    """Contours QPV 2015 du Nord (IGN, Licence Ouverte) : la mairie d'Anzin est hors
+    QPV, la place de la Republique d'Anzin dans le QP059020 ou a proximite."""
+    import importlib
+    sys.argv = ["test"]
+    g = importlib.import_module("geocodage_ban")
+    ref = qpv.ReferentielQPV(DONNEES / "qpv_2015_nord_test.geojson", g.vers_lambert93)
+    assert len(ref.quartiers) > 100
+    gj = json.loads((DONNEES / "qpv_2015_nord_test.geojson").read_text(encoding="utf-8"))
+    f = next(f for f in gj["features"] if f["properties"]["code_qp"] == "QP059020")
+    lon, lat = f["geometry"]["coordinates"][0][0][0]          # un sommet du contour
+    t = ref.localiser(*g.vers_lambert93(lon, lat))
+    assert t is not None and t[0] == "QP059020" and t[3] < 1
+    xs, ys = zip(*[g.vers_lambert93(*p) for p in f["geometry"]["coordinates"][0][0]])
+    t = ref.localiser(sum(xs) / len(xs) + 2000, sum(ys) / len(ys) + 2000, rayon=50)
+    assert t is None or t[0] != "QP059020"
+
+
+# ---------------------------------------------------------------- IA --------
+
+def test_ia_ne_garde_que_les_identifiants_demandes():
+    def faux(lot):
+        return [{"id": a["id"], "exploitable": True, "voie": "Rue X"} for a in lot] + \
+               [{"id": "intrus", "exploitable": True, "voie": "Rue Y"}]
+    adresses = [{"id": f"a{i}", "lignes": ["1 rue x"]} for i in range(45)]
+    sortie = ia_reprise.proposer(adresses, journal=lambda m: None, appel=faux)
+    assert set(sortie) == {f"a{i}" for i in range(45)}      # 3 lots de 20 max, intrus rejete
+
+
+def test_ia_erreur_totale_remontee_erreur_partielle_toleree():
+    appels = []
+
+    def tout_echoue(lot):
+        raise ia_reprise.ErreurIA("quota")
+    with pytest.raises(ia_reprise.ErreurIA):
+        ia_reprise.proposer([{"id": "a0"}], journal=lambda m: None, appel=tout_echoue)
+
+    def un_sur_deux(lot):
+        appels.append(1)
+        if lot[0]["id"] == "a0":
+            raise ia_reprise.ErreurIA("quota")
+        return [{"id": a["id"], "exploitable": False} for a in lot]
+    sortie = ia_reprise.proposer([{"id": f"a{i}"} for i in range(40)], journal=lambda m: None,
+                                 appel=un_sur_deux)
+    assert len(sortie) == 20 and len(appels) == 2
+
+
+def test_ia_donnees_envoyees_limitees_a_l_adresse():
+    """Le message envoye au modele ne contient que les champs d'adresse."""
+    vus = []
+    ia_reprise.proposer([{"id": "a0", "lignes": ["305 Rue Guyemer"], "code_postal": "59500",
+                          "commune": "DOUAI", "voies_ban": ["Rue Georges Guynemer"]}],
+                        journal=lambda m: None, appel=lambda lot: vus.extend(lot) or [])
+    assert set(vus[0]) <= {"id", "lignes", "code_postal", "commune", "resultat_actuel", "voies_ban"}
+
+
+def test_simulation_corrige_une_faute_de_frappe():
+    os.environ["GEOCODAGE_IA_FOURNISSEUR"] = "simulation"
+    try:
+        out = ia_reprise.proposer([{"id": "a0", "lignes": ["305 Rue Guyemer"], "code_postal": "59500",
+                                    "commune": "DOUAI", "voies_ban": ["Rue Georges Guynemer", "Rue de Waremme"]}],
+                                  journal=lambda m: None)
+    finally:
+        os.environ.pop("GEOCODAGE_IA_FOURNISSEUR")
+    assert out["a0"]["voie"] == "Rue Georges Guynemer" and out["a0"]["numero"] == "305"
+
+
+# ------------------------------------------------------- bout en bout -------
+
+ADRESSES = pd.DataFrame({
+    "Equipement": ["Equipement A", "Equipement B", "Equipement C", "Equipement D", "Equipement E"],
+    "Adresse": ["2 Place du Général de Gaulle", "305 Rue Guyemer", "1 Rue Georges Lefèvre",
+                "26 bis Rue des Près", "Inconnue"],
+    "CP": ["59800", "59500", "59000", "59440", "59000"],
+    "Ville": ["LILLE", "DOUAI", "LILLE", "AVESNES SUR HELPE", "LILLE"],
+})
+
+
+@pytest.mark.reseau
+def test_bout_en_bout_avec_ia_simulee_et_qpv(tmp_path):
+    entree = tmp_path / "adresses.xlsx"
+    # Repete 4 fois : la detection automatique du code postal s'appuie sur des
+    # valeurs qui se repetent (un identifiant, lui, ne se repete pas).
+    pd.concat([ADRESSES] * 4, ignore_index=True).to_excel(entree, index=False)
+    sortie, avancement = tmp_path / "res", tmp_path / "avancement.json"
+    env = dict(os.environ, GEOCODAGE_IA_FOURNISSEUR="simulation")
+
+    # 1. Analyse (detection des colonnes, sans geocodage)
+    analyse = tmp_path / "analyse.json"
+    subprocess.run([sys.executable, "-I", str(MOTEUR / "geocodage_ban.py"), str(entree), "--analyse",
+                    str(analyse)], check=True, capture_output=True, env=env)
+    det = json.loads(analyse.read_text(encoding="utf-8"))["onglets"][0]["detection"]
+    assert det["adresse"] == ["Adresse"] and det["code_postal"] == "CP" and det["commune"] == "Ville"
+
+    # 2. Traitement complet
+    p = subprocess.run([sys.executable, "-I", str(MOTEUR / "geocodage_ban.py"), str(entree), "--sortie",
+                        str(sortie), "--ia", "--qpv", str(DONNEES / "qpv_2015_nord_test.geojson"),
+                        "--progression", str(avancement)], capture_output=True, text=True, env=env)
+    assert p.returncode == 0, p.stdout[-3000:] + p.stderr[-3000:]
+    assert json.loads(avancement.read_text(encoding="utf-8"))["pourcentage"] == 100
+    syn = json.loads((sortie / "synthese.json").read_text(encoding="utf-8"))
+    statuts = {s["statut"]: s["lignes"] for s in syn["par_statut"]}
+    assert sum(statuts.values()) == 20
+    assert statuts["Corrigé par IA"] >= 1          # Guyemer -> Georges Guynemer
+    for nom in ("excel", "csv_norme", "geojson"):
+        assert (sortie / syn["fichiers"][nom]).exists()
+    res = pd.read_csv(sortie / syn["fichiers"]["csv"][0], sep=";", dtype=str)
+    guy = res[res["Adresse"] == "305 Rue Guyemer"].iloc[0]
+    assert guy["statut"] == "Corrigé par IA" and "Guynemer" in guy["adresse_geocodee"]
+    assert res[res["Adresse"] == "Inconnue"].iloc[0]["statut"] == "Non localisé"
+    assert "qpv_situation" in res.columns
+    gj = json.loads((sortie / syn["fichiers"]["geojson"]).read_text(encoding="utf-8"))
+    assert 12 <= len(gj["features"]) <= 16 and gj["features"][0]["geometry"]["type"] == "Point"

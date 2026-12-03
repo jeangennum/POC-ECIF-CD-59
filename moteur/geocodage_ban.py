@@ -10,7 +10,16 @@ Limite IGN : 50 requetes/s par IP ; le script reste sous 25 req/s.
 
 Dependances : pandas, openpyxl (presents dans ArcGIS Pro). Aucune dependance
 a arcpy : le script tourne aussi en Python standard.
-Usage : python geocodage_excel_ban.py [fichier.xlsx] [--api ban|ign] [--max N]
+Usage : python geocodage_ban.py [fichier.xlsx] [--api ban|ign] [--max N]
+        [--ia] [--qpv contours_qpv.geojson] [--progression avancement.json]
+        [--colonnes-adresse "Adresse 1" "Adresse 2"] [--colonne-cp CP]
+        [--colonne-insee INSEE] [--colonne-commune Ville] [--analyse]
+
+  --ia           passe 6 : reprise par IA (Claude) des adresses non trouvees au
+                 numero ; voir ia_reprise.py pour la configuration.
+  --qpv          croisement avec les contours QPV (dans le QPV / a moins de 500 m).
+  --progression  fichier JSON mis a jour pendant le traitement (web part).
+  --analyse      lit le fichier, detecte les colonnes et s'arrete (JSON sur stdout).
 """
 
 from pathlib import Path
@@ -103,6 +112,12 @@ COMMUNES_ASSOCIEES = {
 # Rayon de recherche quand l'adresse n'existe pas dans la commune indiquee.
 RAYON_VOISIN_KM = 15
 
+# Passe 6 : reprise par IA des adresses non localisees au numero (--ia).
+REPRISE_IA = False
+# Croisement QPV (--qpv contours.geojson) : rayon en metres.
+FICHIER_QPV = None
+RAYON_QPV = 500
+
 QUALITE = {
     "housenumber": "à l'adresse",
     "street": "à la rue",
@@ -123,13 +138,31 @@ class Avancement:
     # Poids (en %) de chaque etape dans le traitement d'un onglet.
     ETAPES = [("communes", 8, "verification des communes"), ("structuration", 4, "analyse des adresses"),
               ("passe1", 33, "passe 1 : geocodage en lot"), ("passe2", 15, "passe 2 : variantes"),
-              ("passe3", 28, "passe 3 : recherche fine"), ("passe4", 4, "passe 4 : communes"),
-              ("passe5", 6, "passe 5 : communes voisines"), ("restitution", 2, "mise en forme")]
+              ("passe3", 24, "passe 3 : recherche fine"), ("passe4", 4, "passe 4 : communes"),
+              ("passe5", 6, "passe 5 : communes voisines"), ("passe6", 4, "passe 6 : reprise IA"),
+              ("restitution", 2, "mise en forme")]
 
     def __init__(self):
         self.total_lignes, self.base, self.lignes = 1, 0, 0
         self.onglet, self.t0, self.dernier, self.affiche = "", time.time(), 0.0, False
         self.pct = 0.0
+        self.fichier = None        # suivi JSON (--progression)
+        self.dernier_fichier = 0.0
+
+    def ecrire_fichier(self, libelle, fait=0, total=0, force=False, termine=False):
+        if not self.fichier:
+            return
+        maintenant = time.time()
+        if not force and maintenant - self.dernier_fichier < 1.0:
+            return
+        self.dernier_fichier = maintenant
+        ecoule = maintenant - self.t0
+        etat = {"pourcentage": 100.0 if termine else round(self.pct, 1), "etape": libelle,
+                "onglet": self.onglet, "fait": fait, "total": total, "ecoule_s": round(ecoule),
+                "reste_s": round(ecoule * (100 - self.pct) / self.pct) if self.pct >= 2 and not termine else None}
+        tmp = self.fichier.with_suffix(".tmp")
+        tmp.write_text(json.dumps(etat, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(self.fichier)
 
     def debut(self, total_lignes):
         self.total_lignes, self.t0 = max(total_lignes, 1), time.time()
@@ -153,6 +186,7 @@ class Avancement:
         frac = (cumul + self.ETAPES[k][1] * min(fait / max(total, 1), 1)) / 100
         pct = 100 * (self.base + self.lignes * frac) / self.total_lignes
         self.pct = max(self.pct, min(pct, 100))
+        self.ecrire_fichier(self.ETAPES[k][2], fait, total, force)
         maintenant = time.time()
         if not force and maintenant - self.dernier < 0.5:
             return
@@ -1368,6 +1402,7 @@ def structurer(lignes_adresse, cp, insee, commune, notes=None, alertes=None):
         "alternatives": alternatives, "anomalies": anomalies, "insee": insee, "cp": cp,
         "commune": txt(commune), "hors_france": hors_france, "adresse_structuree": adresse,
         "sans_commune": sans_commune, "refus": bool(refus) and not voie, "alertes": list(alertes or []),
+        "lignes_brutes": [b for b in bruts if b],
     }
 
 # =============================================================================
@@ -1701,6 +1736,151 @@ def est_final(best):
         "code postal" not in best[0][3]
 
 
+# =============================================================================
+# PASSE 6 : REPRISE PAR IA (optionnelle, --ia)
+# =============================================================================
+# L'IA ne fournit jamais de coordonnees : elle propose une adresse corrigee,
+# que la BAN doit confirmer avec les controles habituels (meilleur/evaluer).
+# Toute localisation obtenue ainsi reste "a verifier" (statut "Corrige par IA").
+
+
+def a_reprendre_ia(s, b):
+    if s["hors_france"] or s["sans_commune"] or s["refus"] or not s.get("lignes_brutes"):
+        return False
+    if b is None:
+        return True
+    return b[0][1] in ("municipality", "locality") or b[0][2] != "fiable"
+
+
+def voies_connues(s, maxi=15):
+    """Voies et lieux-dits BAN de la commune proches de l'adresse saisie : l'IA
+    choisit de preference parmi eux (limite les inventions)."""
+    if not s["insee"]:
+        return []
+    requetes = [s["voie"], nom_sans_type(s["voie"]), s["lieu_dit"]]
+    requetes += [a[1] for a in s["alternatives"][:2]]
+    if not any(requetes):
+        requetes = [" ".join(s["lignes_brutes"])]
+    # La recherche plein texte de la BAN ne tolere pas toutes les fautes
+    # ("GUYEMER" ne trouve rien) : on interroge aussi par prefixe des mots
+    # les plus longs ("GUY" -> "Rue Georges Guynemer").
+    mots = sorted({m for m in nom_sans_type(s["voie"] or s["lieu_dit"]).split() if len(m) >= 5},
+                  key=len, reverse=True)[:2]
+    requetes += [m[:3] for m in mots] + [m[:5] for m in mots]
+    reference = s["voie"] or s["lieu_dit"] or " ".join(s["lignes_brutes"])
+    noms = {}
+    for q in dict.fromkeys(x for x in requetes if x and len(x) >= 3):
+        for type_ in ("street", "locality"):
+            for r in geocoder_json(q, s["insee"], type_, 10, tous=True, autocomplete=1):
+                v = r.get("voie") or r.get("label")
+                if v and v not in noms:
+                    noms[v] = similarite(reference, v)
+    return [v for v, _ in sorted(noms.items(), key=lambda x: -x[1])][:maxi]
+
+
+def confirmer_proposition_ia(s, c):
+    """Renvoie la proposition de l'IA a la BAN. Retour (meilleur, s2, note)."""
+    numero, voie, lieu = txt(c.get("numero")), txt(c.get("voie")), txt(c.get("lieu_dit"))
+    cp = txt(c.get("code_postal")) or s["cp"]
+    commune = txt(c.get("commune")) or s["commune"]
+    insee, note = s["insee"], ""
+    if (s["commune"] and norm(commune) != norm(s["commune"])) or (s["cp"] and cp != s["cp"]):
+        m = geocoder_json(commune or cp, None, "municipality", 1,
+                          postcode=cp if re.fullmatch(r"\d{5}", cp) else None)
+        insee = m.get("citycode") or ""
+        note = f"commune/code postal corriges par l'IA ({s['cp']} {s['commune']} -> {cp} {commune})"
+    s2 = structurer([f"{numero} {voie}".strip(), lieu], cp, insee, commune)
+    sfx = "" if s2["insee"] else f" {s2['cp']} {s2['commune']}"
+    cand = []
+    if s2["numero"] and s2["voie"]:
+        cand += [(r, s2["numero"], s2["voie"], "6-IA") for r in
+                 geocoder_json(s2["adresse_structuree"] + sfx, s2["insee"] or None, "housenumber", 10, tous=True)]
+    if s2["voie"]:
+        cand += [(r, s2["numero"], s2["voie"], "6-IA") for r in
+                 geocoder_json(s2["voie"] + sfx, s2["insee"] or None, "street", 5, tous=True)]
+    lieu2 = s2["lieu_dit"] or ("" if s2["numero"] else s2["voie"])
+    if lieu2:
+        cand += [(r, "", lieu2, "6-IA") for r in
+                 geocoder_json(lieu2 + sfx, s2["insee"] or None, "locality", 3, tous=True)]
+    return meilleur(s2, cand), s2, note
+
+
+def passe_ia(uniques, resultats):
+    """Modifie `resultats` en place. Retourne {cle: infos IA pour la restitution}."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import ia_reprise  # noqa: E402  (charge seulement si --ia)
+
+    cibles = [k for k, s in uniques.items() if a_reprendre_ia(s, resultats[k])]
+    journal(f"Passe 6 (reprise IA) : {len(cibles)} adresses non localisees au numero de facon sure...")
+    if not cibles:
+        return {}
+    ids = {f"a{i}": k for i, k in enumerate(cibles)}
+    with ThreadPoolExecutor(NB_THREADS) as ex:
+        voies = dict(zip(ids, ex.map(lambda k: voies_connues(uniques[k]), ids.values())))
+    AVANCEMENT.maj("passe6", len(cibles) // 4, len(cibles), force=True)
+    demandes = []
+    for i, k in ids.items():
+        s, b = uniques[k], resultats[k]
+        demandes.append({"id": i, "lignes": s["lignes_brutes"], "code_postal": s["cp"],
+                         "commune": s["commune"] or (insee_existe(s["insee"])[1] if s["insee"] else ""),
+                         "resultat_actuel": (b[1].get("label") + " (" + b[0][3] + ")") if b else "aucun",
+                         "voies_ban": voies[i]})
+    try:
+        props = ia_reprise.proposer(demandes, journal=journal)
+    except Exception as exc:  # IA indisponible : le traitement continue sans elle.
+        journal(f"  IA indisponible ({exc}) : passe 6 ignoree, resultats des passes 1 a 5 conserves.")
+        return {k: {"proposition_ia": "", "confiance_ia": "", "explication_ia": f"IA indisponible : {exc}"}
+                for k in ids.values()}
+    AVANCEMENT.maj("passe6", len(cibles) // 2, len(cibles), force=True)
+
+    def un(i):
+        c = props.get(i)
+        if not c:
+            return i, None, None, None
+        if not c.get("exploitable") or not (txt(c.get("voie")) or txt(c.get("lieu_dit"))):
+            return i, c, None, None
+        b, s2, note = confirmer_proposition_ia(uniques[ids[i]], c)
+        return i, c, b, note
+
+    infos, ameliores = {}, 0
+    with ThreadPoolExecutor(NB_THREADS) as ex:
+        for i, c, b, note in ex.map(un, ids):
+            k = ids[i]
+            if not c:
+                continue
+            texte = " ".join(x for x in (txt(c.get("numero")), txt(c.get("voie")), txt(c.get("lieu_dit")),
+                                         txt(c.get("code_postal")), txt(c.get("commune"))) if x)
+            info = {"proposition_ia": texte if c.get("exploitable") else "adresse jugee inexploitable",
+                    "confiance_ia": c.get("confiance", ""), "explication_ia": txt(c.get("explication"))}
+            ancien = resultats[k][0][0] if resultats[k] else 0
+            s = uniques[k]
+            # Garde-fou : une voie tres differente de la saisie ("Rue de Paris" ->
+            # "Rue du Parc") n'est acceptee que si l'IA est sure d'elle.
+            ecart = similarite(s["voie"], b[1].get("voie") or b[1].get("label")) if b and s["voie"] else 1.0
+            if b and b[0][1] != "municipality" and b[0][0] > ancien and \
+                    ecart < SEUIL_SIMILARITE_MIN and c.get("confiance") != "haute":
+                info["resultat_ia"] = (f"ecartee : voie trop differente de la saisie "
+                                       f"(ressemblance {ecart:.2f}) sans confiance haute")
+                infos[k] = info
+                continue
+            if b and b[0][1] != "municipality" and b[0][0] > ancien:
+                (rang, prec, fiab, motif, sim), r, _ = b
+                motif = (f"adresse corrigee par IA (confiance {c.get('confiance')}, ressemblance "
+                         f"avec la saisie {ecart:.2f}) : {texte} ; controle BAN : {motif}" +
+                         (f" ; {note}" if note else ""))
+                resultats[k] = ((rang, prec, "a verifier", motif, sim), r, "6-IA")
+                info["resultat_ia"] = "confirmee par la BAN"
+                ameliores += 1
+            elif c.get("exploitable"):
+                info["resultat_ia"] = "non confirmee par la BAN (resultat precedent conserve)"
+            else:
+                info["resultat_ia"] = "sans objet"
+            infos[k] = info
+    AVANCEMENT.maj("passe6", len(cibles), len(cibles), force=True)
+    journal(f"  -> {len(props)} propositions IA, {ameliores} confirmees par la BAN (a valider).")
+    return infos
+
+
 def traiter(df, col_lignes, col_cp, col_insee, col_commune, max_lignes=None):
     if max_lignes:
         df = df.head(max_lignes).copy()
@@ -1889,6 +2069,9 @@ def traiter(df, col_lignes, col_cp, col_insee, col_commune, max_lignes=None):
             if b:
                 resultats[k] = b
 
+    # ---- Passe 6 : reprise par IA (optionnelle) ----
+    infos_ia = passe_ia(uniques, resultats) if REPRISE_IA else {}
+
     # ---- Restitution ----
     journal("Restitution...")
     AVANCEMENT.maj("restitution", 0, 1, force=True)
@@ -1907,6 +2090,10 @@ def traiter(df, col_lignes, col_cp, col_insee, col_commune, max_lignes=None):
             "complement_adresse": s["complement"], "commune_deleguee_lieu_dit": s["lieu_dit"],
             "anomalies_structure": "; ".join(s["anomalies"]),
         }
+        if REPRISE_IA:
+            i = infos_ia.get(k, {})
+            ligne.update({"proposition_ia": i.get("proposition_ia", ""), "confiance_ia": i.get("confiance_ia", ""),
+                          "explication_ia": i.get("explication_ia", ""), "resultat_ia": i.get("resultat_ia", "")})
         if b:
             (rang, precision, fiab, motif, sim), r, passe = b
             lon, lat = r.get("lon"), r.get("lat")
@@ -1986,19 +2173,21 @@ def nom_onglet(nom, pris):
 
 
 STATUTS = [("Réussi à l'adresse", "Réussis à l'adresse"), ("À la rue", "À la rue"),
-           ("Commune / lieu-dit", "Commune - lieu-dit"), ("À vérifier", "À vérifier"),
-           ("Non localisé", "Non localisés")]
+           ("Commune / lieu-dit", "Commune - lieu-dit"), ("Corrigé par IA", "Corrigés par IA"),
+           ("À vérifier", "À vérifier"), ("Non localisé", "Non localisés")]
 
 
 def statut(res):
     """Statut de restitution d'une ligne (un seul par ligne)."""
-    def un(q, f):
+    def un(q, f, p):
         if q == "non localisé":
             return "Non localisé"
+        if p == "6-IA":
+            return "Corrigé par IA"
         if f != "fiable":
             return "À vérifier"
         return {"à l'adresse": "Réussi à l'adresse", "à la rue": "À la rue"}.get(q, "Commune / lieu-dit")
-    return [un(q, f) for q, f in zip(res["qualite_geocodage"], res["fiabilite"])]
+    return [un(q, f, p) for q, f, p in zip(res["qualite_geocodage"], res["fiabilite"], res["passe"])]
 
 
 def ouvrir_ecriture(chemin):
@@ -2085,7 +2274,60 @@ def ecrire(traites, dossier):
         # Detail complet, onglet par onglet du fichier d'origine.
         for f, complet in complets:
             complet.to_excel(w, sheet_name=nom_onglet("Tout - " + str(f), pris), index=False)
+    geojson = ecrire_geojson(complets, ouvrir_ecriture(dossier / f"{base}_geocode.geojson"))
+    resume = {
+        "fichier": FICHIER_ENTREE.name, "date": datetime.datetime.now().isoformat(timespec="seconds"),
+        "lignes": int(len(tous)), "reprise_ia": REPRISE_IA, "qpv": bool(FICHIER_QPV),
+        "par_statut": [{"statut": r["statut"], "lignes": int(r["lignes"]), "pourcentage": float(r["%"])}
+                       for _, r in par_statut.iterrows()],
+        "par_onglet": [{k: (int(v) if isinstance(v, (int, float)) and k != "% réussis à l'adresse" else
+                            float(v) if k == "% réussis à l'adresse" else str(v)) for k, v in r.items()}
+                       for _, r in par_onglet.iterrows()],
+        "motifs": [{"statut": r["statut"], "motif": r["motif"], "lignes": int(r["lignes"])}
+                   for _, r in motifs.head(30).iterrows()],
+        "fichiers": {"excel": xlsx.name, "csv_norme": csv_norme.name, "geojson": geojson.name,
+                     "csv": [c.name for c in csvs]},
+    }
+    if FICHIER_QPV and "qpv_situation" in tous.columns:
+        resume["qpv_situation"] = {str(k): int(v) for k, v in tous["qpv_situation"].value_counts().items() if k}
+    # Lignes a relire dans la web part : corrections IA et "a verifier" (adresse seulement,
+    # pas les autres colonnes du fichier).
+    cols_revue = [c for c in ["onglet", "ligne_excel", "statut", "adresse_initiale", "adresse_geocodee", "motif",
+                              "proposition_ia", "confiance_ia", "explication_ia", "longitude_wgs84",
+                              "latitude_wgs84"] if c in tous.columns]
+    revue = tous[tous["statut"].isin(["Corrigé par IA", "À vérifier", "Non localisé"])][cols_revue].head(500)
+    resume["a_relire"] = json.loads(revue.to_json(orient="records", force_ascii=False))
+    (dossier / "synthese.json").write_text(json.dumps(resume, ensure_ascii=False, indent=1), encoding="utf-8")
     return xlsx, csvs, csv_norme, par_statut, par_onglet
+
+
+def ecrire_geojson(complets, chemin):
+    """Points WGS84 (EPSG:4326, norme GeoJSON) avec toutes les colonnes, pour le SIG
+    (ArcGIS : outil "JSON vers entites" / ajout direct dans ArcGIS Online ; QGIS : glisser-deposer).
+    Les lignes non localisees sont exclues."""
+    entites = []
+    for f, complet in complets:
+        for _, r in complet.iterrows():
+            try:
+                lon, lat = float(r["longitude_wgs84"]), float(r["latitude_wgs84"])
+            except (TypeError, ValueError, KeyError):
+                continue
+            props = {"onglet_source": str(f)}
+            for c, v in r.items():
+                if c in ("longitude_wgs84", "latitude_wgs84"):
+                    continue
+                if v is None or (isinstance(v, float) and math.isnan(v)):
+                    v = None
+                elif hasattr(v, "item"):
+                    v = v.item()
+                elif not isinstance(v, (int, float, bool, str)):
+                    v = str(v)
+                props[str(c)] = v
+            entites.append({"type": "Feature", "geometry": {"type": "Point", "coordinates": [lon, lat]},
+                            "properties": props})
+    chemin.write_text(json.dumps({"type": "FeatureCollection", "features": entites}, ensure_ascii=False),
+                      encoding="utf-8")
+    return chemin
 
 # =============================================================================
 # MAIN
@@ -2115,14 +2357,57 @@ def onglets_a_traiter(tableaux):
     return retenus
 
 
+def analyser(fichier, feuille, sortie):
+    """Mode --analyse : onglets, colonnes detectees et apercu, sans geocodage.
+    Sert a la web part pour faire verifier la structure avant le traitement."""
+    tableaux = lire_tableau(fichier, feuille)
+    onglets, ignores = [], []
+    for nom, brut in tableaux.items():
+        if brut is None or brut.empty or not brut.map(lambda v: bool(txt(v))).any().any():
+            ignores.append({"onglet": str(nom), "raison": "vide"})
+            continue
+        ligne_entete, df = tableau_avec_entete(brut)
+        if df.empty:
+            ignores.append({"onglet": str(nom), "raison": "aucune donnee"})
+            continue
+        try:
+            lignes, c_num, c_voie, c_cp, c_insee, c_com, c_complete, notes, c_secours = detecter_colonnes(df.head(3000))
+        except KeyError as exc:
+            ignores.append({"onglet": str(nom), "raison": f"aucune colonne d'adresse reconnue ({exc})",
+                            "colonnes": [str(c) for c in df.columns]})
+            continue
+        adresse = list(lignes or []) or [c for c in (c_num, c_voie, c_complete) if c]
+        utiles = [c for c in dict.fromkeys(adresse + [c_num, c_voie, c_complete, c_cp, c_insee, c_com]) if c]
+        apercu = [{str(c): txt(df.at[i, c]) for c in utiles} for i in df.index[:5]]
+        onglets.append({
+            "onglet": str(nom), "ligne_entete": int(ligne_entete) + 1, "lignes": int(len(df)),
+            "colonnes": [str(c) for c in df.columns],
+            "detection": {"adresse": [str(c) for c in adresse], "code_postal": c_cp, "code_insee": c_insee,
+                          "commune": c_com},
+            "notes": notes, "apercu": apercu,
+        })
+    Path(sortie).write_text(json.dumps({"fichier": fichier.name, "onglets": onglets, "ignores": ignores},
+                                       ensure_ascii=False, indent=1, default=str), encoding="utf-8")
+
+
 def main():
-    global FICHIER_ENTREE, API, FICHIER_JOURNAL, CACHE_JSON
+    global FICHIER_ENTREE, API, FICHIER_JOURNAL, CACHE_JSON, REPRISE_IA, FICHIER_QPV
+    global COLONNES_ADRESSE, COLONNE_CODE_POSTAL, COLONNE_CODE_INSEE, COLONNE_COMMUNE
     ap = argparse.ArgumentParser()
     ap.add_argument("fichier", nargs="?", default=str(FICHIER_ENTREE))
     ap.add_argument("--feuille", default=FEUILLE_ENTREE)
     ap.add_argument("--api", choices=list(APIS), default=API)
     ap.add_argument("--max", type=int, default=None, help="limiter aux N premieres lignes (test)")
     ap.add_argument("--sortie", default=None)
+    ap.add_argument("--ia", action="store_true", help="passe 6 : reprise par IA des adresses non trouvees")
+    ap.add_argument("--qpv", default=None, help="GeoJSON des contours QPV (croisement dans / a moins de 500 m)")
+    ap.add_argument("--progression", default=None, help="fichier JSON d'avancement (suivi web)")
+    ap.add_argument("--analyse", default=None, metavar="SORTIE.json",
+                    help="detecter les colonnes, ecrire le JSON et s'arreter")
+    ap.add_argument("--colonnes-adresse", nargs="+", default=None)
+    ap.add_argument("--colonne-cp", default=None)
+    ap.add_argument("--colonne-insee", default=None)
+    ap.add_argument("--colonne-commune", default=None)
     # Dans un Notebook (ArcGIS Pro, Jupyter), on ignore les arguments du noyau.
     a = ap.parse_args([] if "ipykernel" in sys.modules else None)
     FICHIER_ENTREE = Path(a.fichier)
@@ -2130,6 +2415,23 @@ def main():
         raise FileNotFoundError(f"Fichier introuvable : {FICHIER_ENTREE}\n"
                                 f"Modifiez FICHIER_EXCEL en haut du script.")
     API = a.api
+    if a.analyse:
+        analyser(FICHIER_ENTREE, a.feuille, a.analyse)
+        return
+    REPRISE_IA = REPRISE_IA or a.ia
+    FICHIER_QPV = a.qpv or FICHIER_QPV
+    COLONNES_ADRESSE = a.colonnes_adresse or COLONNES_ADRESSE
+    COLONNE_CODE_POSTAL = a.colonne_cp or COLONNE_CODE_POSTAL
+    COLONNE_CODE_INSEE = a.colonne_insee or COLONNE_CODE_INSEE
+    COLONNE_COMMUNE = a.colonne_commune or COLONNE_COMMUNE
+    if a.progression:
+        AVANCEMENT.fichier = Path(a.progression)
+        AVANCEMENT.ecrire_fichier("lecture du fichier", force=True)
+    referentiel_qpv = None
+    if FICHIER_QPV:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import qpv  # noqa: E402
+        referentiel_qpv = qpv.ReferentielQPV(FICHIER_QPV, vers_lambert93)
     # Resultats : Documents\\Resultats_geocodage\\<nom du fichier>\\ (hors du dossier
     # des donnees source ; modifiable avec --sortie ou DOSSIER_RESULTATS).
     if a.sortie:
@@ -2176,6 +2478,8 @@ def main():
         res.insert(2, "code_postal_utilise", w["_CP"])
         res.insert(3, "code_insee_utilise", w["_INSEE"])
         res.insert(4, "commune_utilisee", w["_COMMUNE"])
+        if referentiel_qpv:
+            qpv.enrichir(res, referentiel_qpv, RAYON_QPV)
         traites.append((feuille, df, res))
         AVANCEMENT.maj("restitution", 1, 1, force=True)
         AVANCEMENT.onglet_fin()
@@ -2189,6 +2493,7 @@ def main():
         journal(f"CSV complet : {c}")
     journal(f"CSV norme : {csv2}")
     journal(f"TRAITEMENT TERMINE en {time.time() - t0:.0f} s  (100 %)")
+    AVANCEMENT.ecrire_fichier("termine", force=True, termine=True)
     print("\n" + "=" * 78)
     print("  RESULTAT (Excel) :")
     print(f"  {xlsx.resolve()}")
