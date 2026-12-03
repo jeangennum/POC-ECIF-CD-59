@@ -1,0 +1,353 @@
+# -*- coding: utf-8 -*-
+"""
+Service des traitements de geocodage, independant d'Azure Functions.
+
+Cycle de vie d'un traitement (identifiant UUID) :
+  creer()     : enregistre le fichier depose + etat "en_attente"
+  executer()  : lance le moteur (sous-processus), met a jour l'avancement,
+                depose les resultats, SUPPRIME le fichier source (RGPD)
+  etat()      : etat + avancement + synthese (pour la web part)
+  fichier()   : telechargement d'un resultat (liste fermee de noms)
+  supprimer() / purger() : effacement a la demande / apres N jours
+
+Stockage : StockageLocal (developpement) ou StockageBlob (Azure Storage).
+Chaque traitement appartient a l'utilisateur qui l'a depose ; personne
+d'autre ne peut le lire.
+"""
+
+import datetime
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unicodedata
+import uuid
+from pathlib import Path
+
+EXTENSIONS = {".xlsx", ".xlsm", ".xls", ".csv", ".txt"}
+TAILLE_MAX = int(os.environ.get("GEOCODAGE_TAILLE_MAX_MO", "50")) * 1024 * 1024
+DUREE_CONSERVATION_JOURS = int(os.environ.get("GEOCODAGE_CONSERVATION_JOURS", "30"))
+DUREE_MAX_S = int(os.environ.get("GEOCODAGE_DUREE_MAX_S", str(4 * 3600)))
+RE_ID = re.compile(r"^[0-9a-f]{32}$")
+
+
+class ErreurUtilisateur(ValueError):
+    """Erreur a afficher telle quelle a l'utilisateur (HTTP 400)."""
+
+
+class Introuvable(LookupError):
+    """Traitement inexistant ou appartenant a un autre utilisateur (HTTP 404)."""
+
+
+def maintenant():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+
+
+def chemin_moteur():
+    for c in (os.environ.get("GEOCODAGE_MOTEUR"),
+              Path(__file__).resolve().parent / "moteur" / "geocodage_ban.py",
+              Path(__file__).resolve().parents[1] / "moteur" / "geocodage_ban.py"):
+        if c and Path(c).exists():
+            return Path(c)
+    raise FileNotFoundError("Moteur geocodage_ban.py introuvable (variable GEOCODAGE_MOTEUR).")
+
+
+def nom_sur(nom):
+    """Nom de fichier sans chemin ni caractere exotique, extension conservee."""
+    nom = Path(str(nom or "")).name
+    nom = unicodedata.normalize("NFKD", nom).encode("ascii", "ignore").decode()
+    nom = re.sub(r"[^A-Za-z0-9._ -]+", "_", nom).strip(" .")[:120]
+    return nom or "fichier.xlsx"
+
+
+def verifier_fichier(nom, contenu):
+    nom = nom_sur(nom)
+    ext = Path(nom).suffix.lower()
+    if ext not in EXTENSIONS:
+        raise ErreurUtilisateur(f"Format non pris en charge ({ext or 'sans extension'}) : "
+                                f"deposez un fichier Excel (.xlsx, .xls) ou CSV.")
+    if not contenu:
+        raise ErreurUtilisateur("Le fichier est vide.")
+    if len(contenu) > TAILLE_MAX:
+        raise ErreurUtilisateur(f"Fichier trop volumineux ({len(contenu) // 1048576} Mo, "
+                                f"maximum {TAILLE_MAX // 1048576} Mo).")
+    signatures = {".xlsx": b"PK", ".xlsm": b"PK", ".xls": b"\xd0\xcf\x11\xe0"}
+    sig = signatures.get(ext)
+    if sig and not contenu.startswith(sig):
+        raise ErreurUtilisateur("Le contenu ne correspond pas a un fichier Excel valide.")
+    return nom
+
+
+def options_valides(options):
+    """Ne garde que les options connues, avec des types surs."""
+    o = options or {}
+    sortie = {"ia": bool(o.get("ia")), "qpv": bool(o.get("qpv"))}
+    if o.get("feuille"):
+        sortie["feuille"] = str(o["feuille"])[:100]
+    col = o.get("colonnes") or {}
+    if col.get("adresse"):
+        sortie["colonnes_adresse"] = [str(c)[:200] for c in list(col["adresse"])[:6]]
+    for cle in ("code_postal", "code_insee", "commune"):
+        if col.get(cle):
+            sortie[f"colonne_{cle}"] = str(col[cle])[:200]
+    return sortie
+
+
+# =============================================================================
+# STOCKAGE
+# =============================================================================
+
+class StockageLocal:
+    def __init__(self, dossier):
+        self.racine = Path(dossier)
+        self.racine.mkdir(parents=True, exist_ok=True)
+
+    def _p(self, cle):
+        p = (self.racine / cle).resolve()
+        if self.racine.resolve() not in p.parents:
+            raise ValueError("chemin hors du stockage")
+        return p
+
+    def ecrire(self, cle, donnees):
+        p = self._p(cle)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_name(p.name + ".tmp")
+        tmp.write_bytes(donnees)
+        tmp.replace(p)
+
+    def lire(self, cle):
+        p = self._p(cle)
+        if not p.exists():
+            raise Introuvable(cle)
+        return p.read_bytes()
+
+    def existe(self, cle):
+        return self._p(cle).exists()
+
+    def lister(self, prefixe):
+        base = self._p(prefixe) if prefixe else self.racine
+        if not base.exists():
+            return []
+        return [str(p.relative_to(self.racine)).replace(os.sep, "/") for p in base.rglob("*") if p.is_file()]
+
+    def supprimer_prefixe(self, prefixe):
+        p = self._p(prefixe)
+        if p.is_dir():
+            shutil.rmtree(p)
+        elif p.exists():
+            p.unlink()
+
+
+class StockageBlob:
+    """Azure Blob Storage. Identite managee (AZURE_STORAGE_ACCOUNT_URL) ou chaine de
+    connexion (AzureWebJobsStorage, en local avec Azurite)."""
+
+    def __init__(self, conteneur="geocodage"):
+        from azure.storage.blob import BlobServiceClient
+        url = os.environ.get("GEOCODAGE_STORAGE_ACCOUNT_URL")
+        if url:
+            from azure.identity import DefaultAzureCredential
+            service = BlobServiceClient(url, credential=DefaultAzureCredential())
+        else:
+            service = BlobServiceClient.from_connection_string(os.environ["AzureWebJobsStorage"])
+        self.c = service.get_container_client(conteneur)
+        if not self.c.exists():
+            self.c.create_container()
+
+    def ecrire(self, cle, donnees):
+        self.c.upload_blob(cle, donnees, overwrite=True)
+
+    def lire(self, cle):
+        from azure.core.exceptions import ResourceNotFoundError
+        try:
+            return self.c.download_blob(cle).readall()
+        except ResourceNotFoundError as exc:
+            raise Introuvable(cle) from exc
+
+    def existe(self, cle):
+        return self.c.get_blob_client(cle).exists()
+
+    def lister(self, prefixe):
+        return [b.name for b in self.c.list_blobs(name_starts_with=prefixe)]
+
+    def supprimer_prefixe(self, prefixe):
+        for nom in self.lister(prefixe):
+            self.c.delete_blob(nom)
+
+
+def stockage_par_defaut():
+    if os.environ.get("GEOCODAGE_STOCKAGE", "blob") == "local":
+        return StockageLocal(os.environ.get("GEOCODAGE_DOSSIER_LOCAL", "donnees_locales"))
+    return StockageBlob(os.environ.get("GEOCODAGE_CONTENEUR", "geocodage"))
+
+
+# =============================================================================
+# SERVICE
+# =============================================================================
+
+class Service:
+    def __init__(self, stockage, qpv_geojson=None):
+        self.s = stockage
+        self.qpv = qpv_geojson or os.environ.get("GEOCODAGE_QPV_GEOJSON")
+        self.verrou = threading.Lock()
+
+    # ---- etat ----------------------------------------------------------------
+    def _cle(self, tid, nom=""):
+        if not RE_ID.match(tid or ""):
+            raise Introuvable(tid)
+        return f"traitements/{tid}/{nom}"
+
+    def _lire_etat(self, tid):
+        return json.loads(self.s.lire(self._cle(tid, "etat.json")))
+
+    def _ecrire_etat(self, etat):
+        self.s.ecrire(self._cle(etat["id"], "etat.json"),
+                      json.dumps(etat, ensure_ascii=False, indent=1).encode("utf-8"))
+
+    def _maj(self, tid, **champs):
+        with self.verrou:
+            etat = self._lire_etat(tid)
+            etat.update(champs)
+            self._ecrire_etat(etat)
+            return etat
+
+    def etat(self, tid, utilisateur):
+        etat = self._lire_etat(tid)
+        if etat.get("proprietaire") != utilisateur:
+            raise Introuvable(tid)        # meme reponse que "n'existe pas"
+        if etat.get("statut") == "termine" and "synthese" not in etat:
+            try:
+                etat["synthese"] = json.loads(self.s.lire(self._cle(tid, "resultats/synthese.json")))
+            except Introuvable:
+                pass
+        return etat
+
+    def lister(self, utilisateur, limite=50):
+        etats = []
+        for cle in self.s.lister("traitements/"):
+            if cle.endswith("/etat.json"):
+                try:
+                    e = json.loads(self.s.lire(cle))
+                except Exception:
+                    continue
+                if e.get("proprietaire") == utilisateur:
+                    etats.append({k: e.get(k) for k in ("id", "fichier", "statut", "cree_le", "termine_le",
+                                                         "options", "resume")})
+        return sorted(etats, key=lambda e: e.get("cree_le") or "", reverse=True)[:limite]
+
+    # ---- analyse (avant traitement) ---------------------------------------------
+    def analyser(self, nom, contenu):
+        nom = verifier_fichier(nom, contenu)
+        with tempfile.TemporaryDirectory(prefix="geoc_") as d:
+            entree, sortie = Path(d) / nom, Path(d) / "analyse.json"
+            entree.write_bytes(contenu)
+            p = subprocess.run([sys.executable, "-I", str(chemin_moteur()), str(entree), "--analyse", str(sortie)],
+                               capture_output=True, text=True, timeout=300)
+            if p.returncode != 0 or not sortie.exists():
+                raise ErreurUtilisateur("Fichier illisible : " + derniere_erreur(p.stderr or p.stdout))
+            return json.loads(sortie.read_text(encoding="utf-8"))
+
+    # ---- creation / execution ---------------------------------------------------
+    def creer(self, nom, contenu, options, utilisateur):
+        nom = verifier_fichier(nom, contenu)
+        options = options_valides(options)
+        if options["qpv"] and not (self.qpv and Path(self.qpv).exists()):
+            raise ErreurUtilisateur("Le croisement QPV n'est pas configure sur le serveur "
+                                    "(variable GEOCODAGE_QPV_GEOJSON).")
+        tid = uuid.uuid4().hex
+        self.s.ecrire(self._cle(tid, f"entree/{nom}"), contenu)
+        self._ecrire_etat({"id": tid, "proprietaire": utilisateur, "fichier": nom, "taille": len(contenu),
+                           "options": options, "statut": "en_attente", "cree_le": maintenant(),
+                           "avancement": {"pourcentage": 0, "etape": "en file d'attente"}})
+        return tid
+
+    def executer(self, tid):
+        etat = self._lire_etat(tid)
+        if etat["statut"] not in ("en_attente", "en_cours"):
+            return etat                       # deja traite (message rejoue)
+        o = etat["options"]
+        self._maj(tid, statut="en_cours", debut_le=maintenant())
+        with tempfile.TemporaryDirectory(prefix="geoc_") as d:
+            d = Path(d)
+            entree, sortie, avancement = d / etat["fichier"], d / "resultats", d / "avancement.json"
+            entree.write_bytes(self.s.lire(self._cle(tid, f"entree/{etat['fichier']}")))
+            cmd = [sys.executable, "-I", str(chemin_moteur()), str(entree), "--sortie", str(sortie),
+                   "--progression", str(avancement)]
+            if o.get("ia"):
+                cmd.append("--ia")
+            if o.get("qpv"):
+                cmd += ["--qpv", str(self.qpv)]
+            if o.get("feuille"):
+                cmd += ["--feuille", o["feuille"]]
+            if o.get("colonnes_adresse"):
+                cmd += ["--colonnes-adresse", *o["colonnes_adresse"]]
+            for cle, arg in (("colonne_code_postal", "--colonne-cp"), ("colonne_code_insee", "--colonne-insee"),
+                             ("colonne_commune", "--colonne-commune")):
+                if o.get(cle):
+                    cmd += [arg, o[cle]]
+            journal = d / "sortie_moteur.txt"
+            with journal.open("w", encoding="utf-8") as fj:
+                proc = subprocess.Popen(cmd, stdout=fj, stderr=subprocess.STDOUT, cwd=d)
+                t0 = time.time()
+                while proc.poll() is None:
+                    time.sleep(3)
+                    if avancement.exists():
+                        try:
+                            self._maj(tid, avancement=json.loads(avancement.read_text(encoding="utf-8")))
+                        except (ValueError, OSError):
+                            pass
+                    if time.time() - t0 > DUREE_MAX_S:
+                        proc.kill()
+            ok = proc.returncode == 0 and (sortie / "synthese.json").exists()
+            texte = "" if ok else journal.read_text(encoding="utf-8", errors="replace")
+            if ok:
+                for f in sortie.iterdir():
+                    if f.is_file() and not f.name.startswith("cache_"):
+                        self.s.ecrire(self._cle(tid, f"resultats/{f.name}"), f.read_bytes())
+        # RGPD : le fichier source n'est plus conserve une fois traite.
+        self.s.supprimer_prefixe(self._cle(tid, "entree/"))
+        if not ok:
+            return self._maj(tid, statut="erreur", termine_le=maintenant(),
+                             erreur=derniere_erreur(texte) or "le traitement a echoue")
+        syn = json.loads(self.s.lire(self._cle(tid, "resultats/synthese.json")))
+        resume = {s["statut"]: s["lignes"] for s in syn["par_statut"]}
+        return self._maj(tid, statut="termine", termine_le=maintenant(), resume=resume,
+                         avancement={"pourcentage": 100, "etape": "termine"})
+
+    # ---- fichiers / suppression ---------------------------------------------------
+    def fichier(self, tid, nom, utilisateur):
+        etat = self.etat(tid, utilisateur)
+        f = (etat.get("synthese") or {}).get("fichiers") or {}
+        autorises = {f.get("excel"), f.get("csv_norme"), f.get("geojson"), *(f.get("csv") or [])} - {None}
+        if nom not in autorises:
+            raise Introuvable(nom)
+        return self.s.lire(self._cle(tid, f"resultats/{nom}"))
+
+    def supprimer(self, tid, utilisateur):
+        self.etat(tid, utilisateur)
+        self.s.supprimer_prefixe(self._cle(tid))
+
+    def purger(self, jours=DUREE_CONSERVATION_JOURS):
+        limite = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=jours)).isoformat()
+        n = 0
+        for cle in self.s.lister("traitements/"):
+            if cle.endswith("/etat.json"):
+                e = json.loads(self.s.lire(cle))
+                if (e.get("cree_le") or "") < limite:
+                    self.s.supprimer_prefixe(cle.rsplit("/", 1)[0] + "/")
+                    n += 1
+        return n
+
+
+def derniere_erreur(texte):
+    """Derniere ligne d'erreur lisible du journal du moteur (sans pile Python)."""
+    lignes = [l.strip() for l in (texte or "").replace("\r", "\n").splitlines() if l.strip()]
+    for l in reversed(lignes):
+        if re.match(r"^\w*(Error|Exception)\b|^(ValueError|KeyError|FileNotFoundError|ImportError)", l):
+            return l.split(":", 1)[-1].strip()[:500]
+    return lignes[-1][:500] if lignes else ""

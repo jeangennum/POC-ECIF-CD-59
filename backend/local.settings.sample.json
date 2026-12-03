@@ -1,0 +1,16 @@
+{
+  "IsEncrypted": false,
+  "Values": {
+    "FUNCTIONS_WORKER_RUNTIME": "python",
+    "AzureWebJobsStorage": "UseDevelopmentStorage=true",
+    "GEOCODAGE_AUTH_DEV": "1",
+    "GEOCODAGE_STOCKAGE": "blob",
+    "GEOCODAGE_CONSERVATION_JOURS": "30",
+    "GEOCODAGE_REQ_PAR_SECONDE": "25",
+    "GEOCODAGE_QPV_GEOJSON": "referentiels/qpv_2024.geojson",
+    "GEOCODAGE_IA_FOURNISSEUR": "foundry",
+    "GEOCODAGE_IA_MODELE": "claude-opus-5-5",
+    "GEOCODAGE_IA_EFFORT": "medium",
+    "ANTHROPIC_FOUNDRY_RESOURCE": "<nom-de-la-ressource-foundry>"
+  }
+}

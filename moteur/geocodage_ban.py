@@ -32,6 +32,7 @@ import html
 import io
 import json
 import math
+import os
 import re
 import sys
 import threading
@@ -83,7 +84,8 @@ TAILLE_LOT_CSV = 5000          # lignes par envoi CSV
 TIMEOUT = 300
 NB_TENTATIVES = 4
 PAUSE_REESSAI = 3
-REQ_PAR_SECONDE = 25           # limite IGN = 50/s, on reste prudent
+REQ_PAR_SECONDE = int(os.environ.get("GEOCODAGE_REQ_PAR_SECONDE", "25"))  # limite IGN = 50/s par IP
+# (sur serveur, plusieurs traitements simultanes partagent la meme IP : baisser la valeur)
 NB_THREADS = 8
 
 # Criteres conservateurs d'une localisation au numero (script d'origine).

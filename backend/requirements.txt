@@ -1,0 +1,11 @@
+# Azure Functions
+azure-functions
+azure-storage-blob>=12.20
+azure-identity>=1.17
+# Moteur de geocodage
+pandas>=2.2
+openpyxl>=3.1
+xlsxwriter>=3.2
+xlrd>=2.0.1
+# Reprise IA (Claude via Microsoft Foundry ou API Claude)
+anthropic>=2.16
