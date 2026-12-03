@@ -34,10 +34,23 @@ export default class GeocodageBanWebPart extends BaseClientSideWebPart<IGeocodag
     if (this._api && cle === this._cleApi) {
       return this._api;
     }
-    const aad = await this.context.aadHttpClientFactory.getClient(ressourceApi);
-    const requeteur: Requeteur = (url, init) =>
-      aad.fetch(url, AadHttpClient.configurations.v1, init) as unknown as Promise<Response>;
-    this._api = new ApiGeocodage(urlApi, requeteur);
+    const aad = await this.context.aadHttpClientFactory.getClient(ressourceApi.trim());
+    // SharePoint ne donne le vrai motif (code AADSTS...) qu'au premier echec de jeton,
+    // puis repond seulement "Token request previously failed" : on garde le premier.
+    let premiereErreur = '';
+    const requeteur: Requeteur = async (url, init) => {
+      try {
+        return await (aad.fetch(url, AadHttpClient.configurations.v1, init) as unknown as Promise<Response>);
+      } catch (e) {
+        const message = (e as Error).message || String(e);
+        console.error('[Geocodage BAN] echec AadHttpClient pour la ressource', ressourceApi, e);
+        if (!premiereErreur) {
+          premiereErreur = message;
+        }
+        throw new Error(`jeton Entra ID refusé pour « ${ressourceApi.trim()} » : ${premiereErreur}`);
+      }
+    };
+    this._api = new ApiGeocodage(/^https?:\/\//i.test(urlApi.trim()) ? urlApi.trim() : `https://${urlApi.trim()}`, requeteur);
     this._cleApi = cle;
     return this._api;
   }
