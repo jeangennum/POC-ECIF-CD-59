@@ -62,11 +62,27 @@ def env_moteur():
     (pandas...) sont dans .python_packages, ajoute au sys.path du worker mais pas
     toujours a PYTHONPATH. On transmet donc le sys.path courant."""
     env = dict(os.environ)
-    chemins = [p for p in sys.path if p and Path(p).is_dir()]
+    ici = Path(__file__).resolve().parent
+    chemins = [str(ici / ".python_packages" / "lib" / "site-packages"),
+               f"/home/site/wwwroot/.python_packages/lib/site-packages"]
+    # seulement les dossiers de paquets, jamais la bibliotheque standard d'un autre Python
+    chemins += [p for p in sys.path if p and ("site-packages" in p or "python_packages" in p)]
+    chemins = [c for c in chemins if Path(c).is_dir()]
     if env.get("PYTHONPATH"):
         chemins.append(env["PYTHONPATH"])
     env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(chemins))
     return env
+
+
+def diagnostic_python():
+    """Aide au diagnostic quand le moteur ne trouve pas ses dependances."""
+    try:
+        import importlib.util
+        pandas_parent = bool(importlib.util.find_spec("pandas"))
+    except Exception:  # noqa: BLE001
+        pandas_parent = False
+    return (f" [python={sys.executable} {sys.version.split()[0]} ; pandas visible par la Function : "
+            f"{'oui' if pandas_parent else 'non'} ; PYTHONPATH moteur={env_moteur().get('PYTHONPATH', '')[:400]}]")
 
 
 def nom_sur(nom):
@@ -264,7 +280,10 @@ class Service:
             p = subprocess.run([sys.executable, str(chemin_moteur()), str(entree), "--analyse", str(sortie)],
                                capture_output=True, text=True, timeout=300, env=env_moteur())
             if p.returncode != 0 or not sortie.exists():
-                raise ErreurUtilisateur("Fichier illisible : " + derniere_erreur(p.stderr or p.stdout))
+                msg = derniere_erreur(p.stderr or p.stdout)
+                if "No module named" in msg:
+                    msg += diagnostic_python()
+                raise ErreurUtilisateur("Fichier illisible : " + msg)
             return json.loads(sortie.read_text(encoding="utf-8"))
 
     # ---- creation / execution ---------------------------------------------------
@@ -328,7 +347,8 @@ class Service:
         self.s.supprimer_prefixe(self._cle(tid, "entree/"))
         if not ok:
             return self._maj(tid, statut="erreur", termine_le=maintenant(),
-                             erreur=derniere_erreur(texte) or "le traitement a echoue")
+                             erreur=((derniere_erreur(texte) or "le traitement a echoue")
+                                    + (diagnostic_python() if "No module named" in texte else "")))
         syn = json.loads(self.s.lire(self._cle(tid, "resultats/synthese.json")))
         resume = {s["statut"]: s["lignes"] for s in syn["par_statut"]}
         return self._maj(tid, statut="termine", termine_le=maintenant(), resume=resume,
