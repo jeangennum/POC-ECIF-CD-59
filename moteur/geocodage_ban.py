@@ -1443,6 +1443,12 @@ def http(req, timeout=TIMEOUT):
                 continue
             if exc.code in (400, 404, 413):
                 raise
+            # 504 "The request is taking too long" : la Geoplateforme le renvoie de
+            # facon systematique pour certaines requetes nationales (type=housenumber
+            # sans citycode, voie inexistante). Une seule nouvelle tentative, sinon
+            # la passe 5 perd ~30 s par adresse en relances inutiles.
+            if exc.code == 504 and tentative >= 2:
+                raise
         except Exception as exc:
             derniere = f"{type(exc).__name__}: {exc}"
         time.sleep(PAUSE_REESSAI * tentative)
@@ -1805,6 +1811,14 @@ def confirmer_proposition_ia(s, c):
     return meilleur(s2, cand), s2, note
 
 
+def ressemblance_voie(saisie, proposee):
+    """Meilleure ressemblance entre le libelle complet et le nom principal (dernier
+    mot significatif) : 'RUE GUYEMER' / 'Rue Georges Guynemer' -> GUYEMER/GUYNEMER."""
+    a, b = nom_sans_type(saisie).split(), nom_sans_type(proposee).split()
+    principal = difflib.SequenceMatcher(None, a[-1], b[-1]).ratio() if a and b else 0
+    return max(similarite(saisie, proposee), principal)
+
+
 def passe_ia(uniques, resultats):
     """Modifie `resultats` en place. Retourne {cle: infos IA pour la restitution}."""
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -1856,7 +1870,7 @@ def passe_ia(uniques, resultats):
             s = uniques[k]
             # Garde-fou : une voie tres differente de la saisie ("Rue de Paris" ->
             # "Rue du Parc") n'est acceptee que si l'IA est sure d'elle.
-            ecart = similarite(s["voie"], b[1].get("voie") or b[1].get("label")) if b and s["voie"] else 1.0
+            ecart = ressemblance_voie(s["voie"], b[1].get("voie") or b[1].get("label")) if b and s["voie"] else 1.0
             if b and b[0][1] != "municipality" and b[0][0] > ancien and \
                     ecart < SEUIL_SIMILARITE_MIN and c.get("confiance") != "haute":
                 info["resultat_ia"] = (f"ecartee : voie trop differente de la saisie "
