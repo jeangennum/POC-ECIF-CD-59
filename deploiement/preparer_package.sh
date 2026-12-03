@@ -9,6 +9,7 @@ rm -rf "$RACINE/dist" && mkdir -p "$DIST/referentiels"
 cp "$RACINE"/backend/{function_app.py,api.py,traitements.py,host.json,requirements.txt} "$DIST/"
 cp -r "$RACINE/moteur" "$DIST/moteur"
 find "$DIST" -name "__pycache__" -prune -exec rm -rf {} +
+chmod -R a+rX "$DIST"   # lisible par le compte d'execution d'Azure Functions
 if [ "${1:-}" != "" ]; then
   cp "$1" "$DIST/referentiels/qpv_2024.geojson"
   echo "Referentiel QPV inclus : $1"
