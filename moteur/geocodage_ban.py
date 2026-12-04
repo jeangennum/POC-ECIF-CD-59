@@ -84,9 +84,11 @@ TAILLE_LOT_CSV = 5000          # lignes par envoi CSV
 TIMEOUT = 300
 NB_TENTATIVES = 4
 PAUSE_REESSAI = 3
-REQ_PAR_SECONDE = int(os.environ.get("GEOCODAGE_REQ_PAR_SECONDE", "25"))  # limite IGN = 50/s par IP
+REQ_PAR_SECONDE = int(os.environ.get("GEOCODAGE_REQ_PAR_SECONDE", "40"))  # limite IGN = 50/s par IP
 # (sur serveur, plusieurs traitements simultanes partagent la meme IP : baisser la valeur)
-NB_THREADS = 8
+# Chaque requete attend ~0,2 s la reponse de la Geoplateforme : il faut assez de requetes
+# en vol pour atteindre REQ_PAR_SECONDE (16 x 5 req/s = 80 > 40).
+NB_THREADS = int(os.environ.get("GEOCODAGE_THREADS", "16"))
 
 # Criteres conservateurs d'une localisation au numero (script d'origine).
 SEUIL_SCORE_BAN = 0.75
@@ -759,14 +761,15 @@ def taux_communes(serie, n=12):
     vals = [v for v in pd.unique(serie.astype(str).str.strip()) if v][:n]
     if not vals:
         return 0
-    ok = 0
-    for v in vals:
-        if v not in _CACHE_COMMUNES:
-            r = geocoder_json(v, None, "municipality", 1)
-            _CACHE_COMMUNES[v] = bool(r.get("city")) and difflib.SequenceMatcher(
-                None, norm(v), norm(r.get("city"))).ratio() >= 0.8
-        ok += _CACHE_COMMUNES[v]
-    return ok / len(vals)
+    def connue(v):
+        r = geocoder_json(v, None, "municipality", 1)
+        return v, bool(r.get("city")) and difflib.SequenceMatcher(None, norm(v), norm(r.get("city"))).ratio() >= 0.8
+
+    a_faire = [v for v in vals if v not in _CACHE_COMMUNES]
+    if a_faire:
+        with ThreadPoolExecutor(min(NB_THREADS, len(a_faire))) as ex:
+            _CACHE_COMMUNES.update(ex.map(connue, a_faire))
+    return sum(_CACHE_COMMUNES[v] for v in vals) / len(vals)
 
 
 def detecter_colonnes(df):
@@ -1443,13 +1446,75 @@ LIMITEUR = Limiteur(REQ_PAR_SECONDE)
 UA = {"User-Agent": "CD59-geocodage-excel/1.0"}
 
 
+class Connexions(threading.local):
+    """Une connexion HTTPS persistante par thread et par hote (keep-alive) : evite une
+    poignee de main TLS par requete, soit environ la moitie du temps de chaque appel.
+    Passe par le proxy HTTPS de l'environnement s'il y en a un."""
+
+    def __init__(self):
+        self.par_hote = {}
+
+    def ouvrir(self, hote, timeout):
+        import http.client
+        import ssl
+        proxy = urllib.request.getproxies().get("https")
+        if proxy and not urllib.request.proxy_bypass(hote):
+            p = urllib.parse.urlparse(proxy if "://" in proxy else "http://" + proxy)
+            c = http.client.HTTPSConnection(p.hostname, p.port or 8080, timeout=timeout,
+                                            context=ssl.create_default_context())
+            en_tetes = {}
+            if p.username:
+                import base64
+                jeton = base64.b64encode(f"{urllib.parse.unquote(p.username)}:"
+                                         f"{urllib.parse.unquote(p.password or '')}".encode()).decode()
+                en_tetes["Proxy-Authorization"] = "Basic " + jeton
+            c.set_tunnel(hote, 443, headers=en_tetes)
+        else:
+            c = http.client.HTTPSConnection(hote, timeout=timeout, context=ssl.create_default_context())
+        self.par_hote[hote] = c
+        return c
+
+    def envoyer(self, req, timeout):
+        import gzip
+        import http.client
+        u = urllib.parse.urlsplit(req.full_url)
+        chemin = u.path + ("?" + u.query if u.query else "")
+        en_tetes = {**dict(req.header_items()), "Accept-Encoding": "gzip", "Connection": "keep-alive"}
+        for essai in (1, 2):      # connexion fermee par le serveur entre deux requetes : on rouvre
+            c = self.par_hote.get(u.netloc) or self.ouvrir(u.netloc, timeout)
+            c.timeout = timeout
+            if c.sock is not None:
+                c.sock.settimeout(timeout)
+            try:
+                c.request(req.get_method(), chemin, body=req.data, headers=en_tetes)
+                rep = c.getresponse()
+                corps = rep.read()
+            except (http.client.RemoteDisconnected, http.client.CannotSendRequest, http.client.BadStatusLine,
+                    ConnectionError, OSError) as exc:
+                c.close()
+                self.par_hote.pop(u.netloc, None)
+                if essai == 2 or isinstance(exc, TimeoutError):
+                    raise
+                continue
+            if rep.getheader("Content-Encoding", "").lower() == "gzip":
+                corps = gzip.decompress(corps)
+            if rep.getheader("Connection", "").lower() == "close":
+                c.close()
+                self.par_hote.pop(u.netloc, None)
+            if rep.status >= 400:
+                raise urllib.error.HTTPError(req.full_url, rep.status, rep.reason, rep.headers, io.BytesIO(corps))
+            return corps
+
+
+CONNEXIONS = Connexions()
+
+
 def http(req, timeout=TIMEOUT):
     derniere = None
     for tentative in range(1, NB_TENTATIVES + 1):
         try:
             LIMITEUR.attendre()
-            with urllib.request.urlopen(req, timeout=timeout) as rep:
-                return rep.read()
+            return CONNEXIONS.envoyer(req, timeout)
         except urllib.error.HTTPError as exc:
             derniere = f"HTTP {exc.code}"
             if exc.code == 429:

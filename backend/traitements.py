@@ -354,9 +354,12 @@ class Service:
         journal = d / "sortie_moteur.txt"
         with journal.open("w", encoding="utf-8") as fj:
             proc = subprocess.Popen(cmd, stdout=fj, stderr=subprocess.STDOUT, cwd=d, env=env_moteur())
-            t0 = time.time()
+            t0 = dernier = time.time()
             while proc.poll() is None:
-                time.sleep(3)
+                time.sleep(0.5)                 # fin detectee au plus vite
+                if time.time() - dernier < 3:   # avancement publie toutes les 3 s
+                    continue
+                dernier = time.time()
                 if avancement.exists():
                     try:
                         self._maj(tid, avancement=json.loads(avancement.read_text(encoding="utf-8")))
