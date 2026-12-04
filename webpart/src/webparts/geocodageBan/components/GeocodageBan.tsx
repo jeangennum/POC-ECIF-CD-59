@@ -297,6 +297,11 @@ export default function GeocodageBan(props: IGeocodageBanProps): React.ReactElem
       {etape === 'resultat' && etat?.synthese && (
         <Resultats api={api} etat={etat} synthese={etat.synthese} enregistrer={props.enregistrer}
           onNouveau={recommencer}
+          onReintegration={() => {
+            setEtat({ ...etat, statut: 'en_attente', operation: 'reintegration', synthese: undefined,
+              avancement: { pourcentage: 0, etape: 'réintégration des corrections de l’agent IA' } });
+            setEtape('traitement');
+          }}
           onSupprime={() => { recommencer(); }} />
       )}
     </section>

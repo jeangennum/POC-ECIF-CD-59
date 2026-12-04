@@ -2,7 +2,7 @@ import * as React from 'react';
 import {
   DefaultButton, Dropdown, Icon, Link, MessageBar, MessageBarType, PrimaryButton, Text
 } from '@fluentui/react';
-import { type ApiGeocodage, type IEtat, type ISynthese } from '../services/ApiGeocodage';
+import { type ApiGeocodage, type IEtat, type IReintegration, type ISynthese } from '../services/ApiGeocodage';
 import { COULEURS_STATUT, ORDRE_STATUTS, styles } from './styles';
 
 export interface IResultatsProps {
@@ -12,6 +12,8 @@ export interface IResultatsProps {
   enregistrer?: (nom: string, contenu: Blob) => Promise<string>;
   onNouveau: () => void;
   onSupprime: () => void;
+  /** L'Excel complété a été déposé : la web part repasse en suivi du traitement. */
+  onReintegration?: () => void;
 }
 
 const ICONES: Record<string, string> = {
@@ -88,11 +90,69 @@ function BarreStatuts({ synthese }: { synthese: ISynthese }): React.ReactElement
   );
 }
 
+/** Statuts avant / après la réintégration des corrections de l'agent IA. */
+function AvantApres({ r }: { r: IReintegration }): React.ReactElement {
+  const lignes = ORDRE_STATUTS.filter(s => (r.avant[s] ?? 0) + (r.apres[s] ?? 0) > 0);
+  return (
+    <div className={styles.defilement}>
+      <table className={styles.tableau}>
+        <caption className={styles.legendeTableau}>
+          Réintégration du {new Date(r.date).toLocaleString('fr-FR')} ({r.fichier_reprise}) :
+          {' '}{nombre(r.avec_proposition)} lignes traitées par l&apos;agent sur {nombre(r.lignes_reprise)}.
+        </caption>
+        <thead>
+          <tr><th scope="col">Statut</th><th scope="col" className="nombre">Avant</th>
+            <th scope="col" className="nombre">Après</th><th scope="col" className="nombre">Écart</th></tr>
+        </thead>
+        <tbody>
+          {lignes.map(s => {
+            const ecart = (r.apres[s] ?? 0) - (r.avant[s] ?? 0);
+            return (
+              <tr key={s}>
+                <td><span className={styles.legendeItem}>
+                  <span className={styles.pastille} style={{ background: COULEURS_STATUT[s] }} />{s}
+                </span></td>
+                <td className="nombre">{nombre(r.avant[s] ?? 0)}</td>
+                <td className="nombre"><strong>{nombre(r.apres[s] ?? 0)}</strong></td>
+                <td className="nombre">{ecart > 0 ? `+${nombre(ecart)}` : ecart < 0 ? `−${nombre(-ecart)}` : '='}</td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
 export function Resultats(props: IResultatsProps): React.ReactElement {
   const { api, etat, synthese } = props;
   const [info, setInfo] = React.useState<{ type: MessageBarType; texte: React.ReactNode } | undefined>();
   const [filtre, setFiltre] = React.useState<string>('tous');
   const [occupe, setOccupe] = React.useState<string>('');
+  const depot = React.useRef<HTMLInputElement>(null);
+
+  const reintegrer = async (f: File | undefined): Promise<void> => {
+    if (!f) {
+      return;
+    }
+    if (!/\.xlsx$/i.test(f.name)) {
+      setInfo({ type: MessageBarType.error, texte: 'Déposez l’Excel « à reprendre » complété (.xlsx).' });
+      return;
+    }
+    setOccupe('reintegration');
+    setInfo(undefined);
+    try {
+      await api.reintegrer(etat.id, f);
+      props.onReintegration?.();
+    } catch (e) {
+      setInfo({ type: MessageBarType.error, texte: (e as Error).message });
+    } finally {
+      setOccupe('');
+      if (depot.current) {
+        depot.current.value = '';
+      }
+    }
+  };
 
   const reussis = synthese.par_statut.find(p => p.statut === "Réussi à l'adresse");
   const fichiers: Array<{ nom: string; libelle: string; icone: string }> = [
@@ -207,6 +267,67 @@ export function Resultats(props: IResultatsProps): React.ReactElement {
             Le taux de viabilité combine le score de la BAN sur l&apos;adresse proposée, la ressemblance avec
             l&apos;adresse saisie et la confiance de l&apos;IA. Les corrections restent à valider par un agent.
           </Text>
+        </>
+      )}
+
+      {synthese.fichiers.a_reprendre && (
+        <>
+          <Text block className={styles.section}>Reprise des adresses par l&apos;agent IA</Text>
+          {etat.erreur_reintegration && (
+            <MessageBar messageBarType={MessageBarType.error}>
+              La dernière réintégration a échoué ({etat.erreur_reintegration}) : les résultats ci-dessous n&apos;ont pas changé.
+            </MessageBar>
+          )}
+          <ol className={styles.etapesReprise}>
+            <li>
+              Téléchargez les <strong>{nombre(synthese.a_reprendre?.lignes ?? 0)} adresses à reprendre</strong>
+              {' '}({(synthese.a_reprendre?.statuts ?? []).join(', ')}). Le fichier ne contient que les champs
+              d&apos;adresse, aucune autre colonne de votre fichier.
+              <div className={styles.actions}>
+                <DefaultButton iconProps={{ iconName: 'ExcelDocument' }} text="Excel des adresses à reprendre"
+                  disabled={!!occupe || !synthese.a_reprendre?.lignes}
+                  onClick={() => { recuperer(synthese.fichiers.a_reprendre as string, false).catch(() => undefined); }} />
+              </div>
+            </li>
+            <li>
+              Faites-le compléter par l&apos;agent Copilot « Reprise adresses BAN CD59 » (colonnes <code>ia_…</code>).
+              Vous pouvez aussi saisir « oui » ou « non » dans <code>validation_agent</code>.
+            </li>
+            <li>
+              Déposez l&apos;Excel complété : chaque proposition est revérifiée par la BAN, puis l&apos;Excel de base
+              et les statistiques sont mis à jour.
+              <div className={styles.actions}>
+                <input ref={depot} type="file" accept=".xlsx" hidden
+                  onChange={e => { reintegrer(e.target.files?.[0]).catch(() => undefined); }} />
+                <PrimaryButton iconProps={{ iconName: 'Sync' }} text="Déposer l'Excel complété par l'agent"
+                  disabled={!!occupe} onClick={() => depot.current?.click()} />
+              </div>
+            </li>
+          </ol>
+          {synthese.reintegration && (
+            <>
+              <div className={styles.tuiles}>
+                {[
+                  { t: `Corrections appliquées (viabilité ≥ ${seuils.appliquee} %)`, v: synthese.reintegration.appliquees },
+                  { t: 'Suggestions à trancher', v: synthese.reintegration.suggestions },
+                  { t: 'Refusées par l’agent', v: synthese.reintegration.refusees },
+                  { t: 'Sans proposition viable', v: synthese.reintegration.sans_proposition + synthese.reintegration.inexploitables }
+                ].map(x => (
+                  <div key={x.t} className={styles.tuile}>
+                    <span className={styles.tuileTitre}>{x.t}</span>
+                    <span className={styles.tuileValeur}>{nombre(x.v)}</span>
+                  </div>
+                ))}
+              </div>
+              {synthese.reintegration.non_retrouvees > 0 && (
+                <MessageBar messageBarType={MessageBarType.warning}>
+                  {nombre(synthese.reintegration.non_retrouvees)} ligne(s) de l&apos;Excel déposé ne correspondent à
+                  aucune ligne de ce traitement (lignes déplacées ou fichier d&apos;un autre traitement) : ignorées.
+                </MessageBar>
+              )}
+              <AvantApres r={synthese.reintegration} />
+            </>
+          )}
         </>
       )}
 

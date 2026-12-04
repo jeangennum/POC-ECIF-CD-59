@@ -8,6 +8,7 @@ serveur de developpement (serveur_local.py).
   GET    /api/traitements                      historique de l'utilisateur
   GET    /api/traitements/{id}                 etat, avancement, synthese
   GET    /api/traitements/{id}/fichiers/{nom}  telechargement d'un resultat
+  POST   /api/traitements/{id}/reintegration   corps = Excel "a reprendre" complete ; X-Nom-Fichier
   DELETE /api/traitements/{id}                 effacement immediat
 
 Les en-tetes texte sont encodes avec encodeURIComponent cote navigateur.
@@ -61,6 +62,11 @@ def traiter(service, methode, chemin, en_tetes, corps, utilisateur, mettre_en_fi
         if m and methode == "DELETE":
             service.supprimer(m.group(1), utilisateur)
             return 204, {}, b""
+        m = re.fullmatch(r"/api/traitements/([0-9a-f]{32})/reintegration", chemin)
+        if m and methode == "POST":
+            service.reintegrer(m.group(1), _entete(en_tetes, "X-Nom-Fichier"), corps, utilisateur)
+            mettre_en_file(m.group(1))
+            return _json(202, {"id": m.group(1)})
         m = re.fullmatch(r"/api/traitements/([0-9a-f]{32})/fichiers/([^/]+)", chemin)
         if m and methode == "GET":
             nom = urllib.parse.unquote(m.group(2))

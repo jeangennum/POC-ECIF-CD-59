@@ -1,0 +1,78 @@
+{
+  "swagger": "2.0",
+  "info": {
+    "title": "BAN Géocodage CD59",
+    "description": "Recherche dans la Base Adresse Nationale (Géoplateforme IGN). Expose uniquement l'appel utilisé par le script de géocodage du CD59 : GET /search.",
+    "version": "1.0"
+  },
+  "host": "data.geopf.fr",
+  "basePath": "/geocodage",
+  "schemes": ["https"],
+  "consumes": [],
+  "produces": ["application/json"],
+  "paths": {
+    "/search": {
+      "get": {
+        "operationId": "Rechercher",
+        "summary": "Rechercher une adresse, une voie, un lieu-dit ou une commune dans la BAN",
+        "description": "Même requête que le script de géocodage. Utiliser citycode (code INSEE) pour limiter à une commune. Pour retrouver une voie mal orthographiée : type=street, autocomplete=1 et les premières lettres du nom.",
+        "parameters": [
+          {"name": "q", "in": "query", "required": true, "type": "string", "x-ms-summary": "Texte recherché",
+           "description": "Adresse, voie ou lieu (3 à 200 caractères, commence par une lettre ou un chiffre)."},
+          {"name": "citycode", "in": "query", "required": false, "type": "string", "x-ms-summary": "Code INSEE",
+           "description": "Code INSEE de la commune (5 caractères), colonne code_insee_utilise."},
+          {"name": "postcode", "in": "query", "required": false, "type": "string", "x-ms-summary": "Code postal",
+           "description": "Code postal à 5 chiffres, si le code INSEE est inconnu."},
+          {"name": "type", "in": "query", "required": false, "type": "string", "x-ms-summary": "Type de résultat",
+           "enum": ["housenumber", "street", "locality", "municipality"],
+           "description": "housenumber = numéro, street = voie, locality = lieu-dit, municipality = commune."},
+          {"name": "limit", "in": "query", "required": false, "type": "integer", "default": 5, "minimum": 1,
+           "maximum": 10, "x-ms-summary": "Nombre de résultats"},
+          {"name": "autocomplete", "in": "query", "required": false, "type": "integer", "default": 0,
+           "enum": [0, 1], "x-ms-summary": "Recherche par début de mot",
+           "description": "1 pour chercher par début de mot (faute de frappe), 0 sinon."},
+          {"name": "lat", "in": "query", "required": false, "type": "number", "x-ms-visibility": "advanced",
+           "x-ms-summary": "Latitude de priorité"},
+          {"name": "lon", "in": "query", "required": false, "type": "number", "x-ms-visibility": "advanced",
+           "x-ms-summary": "Longitude de priorité"}
+        ],
+        "responses": {
+          "200": {
+            "description": "Résultats classés par score décroissant",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "features": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "properties": {
+                        "type": "object",
+                        "properties": {
+                          "label": {"type": "string", "description": "Libellé complet"},
+                          "score": {"type": "number", "description": "Score de 0 à 1"},
+                          "type": {"type": "string", "description": "housenumber, street, locality ou municipality"},
+                          "housenumber": {"type": "string", "description": "Numéro"},
+                          "street": {"type": "string", "description": "Voie"},
+                          "name": {"type": "string", "description": "Nom (voie ou lieu-dit)"},
+                          "postcode": {"type": "string", "description": "Code postal"},
+                          "citycode": {"type": "string", "description": "Code INSEE"},
+                          "city": {"type": "string", "description": "Commune"},
+                          "id": {"type": "string", "description": "Identifiant BAN"}
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {"description": "Requête invalide (q trop court ou trop long)"}
+        }
+      }
+    }
+  },
+  "securityDefinitions": {},
+  "security": []
+}

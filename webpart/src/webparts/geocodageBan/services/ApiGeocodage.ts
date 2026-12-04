@@ -56,6 +56,22 @@ export interface ILigneARelire {
   latitude_wgs84?: number | null;
 }
 
+export interface IReintegration {
+  date: string;
+  fichier_reprise: string;
+  lignes_reprise: number;
+  avec_proposition: number;
+  non_retrouvees: number;
+  appliquees: number;
+  suggestions: number;
+  confirmations: number;
+  refusees: number;
+  sans_proposition: number;
+  inexploitables: number;
+  avant: Record<string, number>;
+  apres: Record<string, number>;
+}
+
 export interface ISynthese {
   fichier: string;
   date: string;
@@ -71,7 +87,11 @@ export interface ISynthese {
     confirmations: number; sans_proposition: number; indisponible: number;
   };
   a_relire: ILigneARelire[];
-  fichiers: { excel: string; csv_norme: string; geojson: string; csv: string[] };
+  fichiers: { excel: string; csv_norme: string; geojson: string; csv: string[]; a_reprendre?: string };
+  /** Excel des adresses aux statuts finaux non réussis, à faire compléter par l'agent IA. */
+  a_reprendre?: { lignes: number; statuts: string[] };
+  /** Bilan de la dernière réintégration des corrections de l'agent IA. */
+  reintegration?: IReintegration;
 }
 
 export type Statut = 'en_attente' | 'en_cours' | 'termine' | 'erreur';
@@ -87,6 +107,8 @@ export interface IEtat {
   resume?: Record<string, number>;
   erreur?: string;
   synthese?: ISynthese;
+  operation?: 'reintegration' | null;
+  erreur_reintegration?: string | null;
 }
 
 export class ErreurApi extends Error {
@@ -144,6 +166,11 @@ export class ApiGeocodage {
   public async lancer(fichier: File, options: IOptionsTraitement): Promise<string> {
     const r = await this.appel<{ id: string }>('/api/traitements', await ApiGeocodage.envoi(fichier, options));
     return r.id;
+  }
+
+  /** Dépose l'Excel « à reprendre » complété par l'agent IA ; le traitement repasse en file. */
+  public async reintegrer(id: string, fichier: File): Promise<void> {
+    await this.appel<{ id: string }>(`/api/traitements/${id}/reintegration`, await ApiGeocodage.envoi(fichier));
   }
 
   public etat(id: string): Promise<IEtat> {

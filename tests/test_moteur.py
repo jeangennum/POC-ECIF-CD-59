@@ -273,3 +273,60 @@ def test_copilot_studio_sans_reponse_json():
             ia_reprise._appel_copilot([{"id": "a0"}], base=base, secret="s3cret", delai=1, pause=0.05)
     finally:
         srv.shutdown()
+
+
+# ------------------------------- Excel "a reprendre" puis reintegration -------
+
+@pytest.mark.reseau
+def test_excel_a_reprendre_puis_reintegration(tmp_path):
+    entree = tmp_path / "adresses.xlsx"
+    pd.concat([ADRESSES] * 4, ignore_index=True).to_excel(entree, index=False)
+    sortie = tmp_path / "res"
+    p = subprocess.run([sys.executable, "-I", str(MOTEUR / "geocodage_ban.py"), str(entree), "--sortie",
+                        str(sortie)], capture_output=True, text=True)
+    assert p.returncode == 0, p.stdout[-3000:] + p.stderr[-3000:]
+    syn = json.loads((sortie / "synthese.json").read_text(encoding="utf-8"))
+    reprise = sortie / syn["fichiers"]["a_reprendre"]
+    a = pd.read_excel(reprise, sheet_name="A reprendre", dtype=str, keep_default_na=False)
+    # Seuls les 4 statuts finaux non reussis, et seulement les champs d'adresse
+    assert set(a["statut"]) <= set(gb.STATUTS_REPRISE) and len(a) == syn["a_reprendre"]["lignes"] > 0
+    assert "Equipement" not in a.columns and "ia_voie" in a.columns
+    assert "Réussi à l'adresse" not in set(a["statut"])
+    guy = a["adresse_initiale"].str.contains("Guyemer")
+    assert guy.sum() == 4 and "Guynemer" in a.loc[guy, "voies_ban_proches"].iloc[0]
+
+    # L'agent remplit l'Excel : Guyemer corrige, Inconnue inexploitable, une ligne refusee
+    a.loc[guy, ["ia_decision", "ia_numero", "ia_voie", "ia_confiance", "ia_explication"]] = \
+        ["exploitable", "305", "Rue Georges Guynemer", "92", "faute de frappe"]
+    inc = a["adresse_initiale"].str.startswith("Inconnue")
+    a.loc[inc, "ia_decision"] = "inexploitable"
+    a.loc[guy.idxmax(), "validation_agent"] = "non"
+    complete = tmp_path / "a_reprendre_complete.xlsx"
+    a.to_excel(complete, sheet_name="A reprendre", index=False)
+
+    base = sortie / syn["fichiers"]["excel"]
+    sortie2 = tmp_path / "res2"
+    p = subprocess.run([sys.executable, "-I", str(MOTEUR / "geocodage_ban.py"), str(base), "--reintegrer",
+                        str(complete), "--sortie", str(sortie2)], capture_output=True, text=True)
+    assert p.returncode == 0, p.stdout[-3000:] + p.stderr[-3000:]
+    syn2 = json.loads((sortie2 / "synthese.json").read_text(encoding="utf-8"))
+    bilan = syn2["reintegration"]
+    assert bilan["appliquees"] == 3 and bilan["refusees"] == 1 and bilan["non_retrouvees"] == 0
+    assert bilan["apres"]["Corrigé par IA"] == bilan["avant"]["Corrigé par IA"] + 3
+    st2 = {s["statut"]: s["lignes"] for s in syn2["par_statut"]}
+    assert sum(st2.values()) == 20 and st2["Corrigé par IA"] == 3
+    res = pd.read_csv(sortie2 / syn2["fichiers"]["csv"][0], sep=";", dtype=str, keep_default_na=False)
+    assert "Equipement" in res.columns                     # l'Excel de base garde toutes les colonnes
+    g = res[res["Adresse"] == "305 Rue Guyemer"]
+    assert (g["statut"] == "Corrigé par IA").sum() == 3 and "Guynemer" in g.iloc[1]["adresse_geocodee"]
+    assert res[res["Adresse"] == "Inconnue"]["decision_ia"].str.startswith("adresse jugee inexploitable").all()
+    # Le nouvel Excel "a reprendre" ne contient plus les lignes corrigees
+    a2 = pd.read_excel(sortie2 / syn2["fichiers"]["a_reprendre"], dtype=str, keep_default_na=False)
+    assert a2["adresse_initiale"].str.contains("Guyemer").sum() == 1
+    # Une 2e reintegration du meme fichier ne double rien (les corriges ne sont plus "a reprendre")
+    p = subprocess.run([sys.executable, "-I", str(MOTEUR / "geocodage_ban.py"),
+                        str(sortie2 / syn2["fichiers"]["excel"]), "--reintegrer", str(complete), "--sortie",
+                        str(tmp_path / "res3")], capture_output=True, text=True)
+    assert p.returncode == 0, p.stdout[-3000:] + p.stderr[-3000:]
+    syn3 = json.loads((tmp_path / "res3" / "synthese.json").read_text(encoding="utf-8"))
+    assert {s["statut"]: s["lignes"] for s in syn3["par_statut"]}["Corrigé par IA"] == 3

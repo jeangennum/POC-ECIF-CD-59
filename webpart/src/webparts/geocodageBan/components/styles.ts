@@ -76,5 +76,6 @@ export const styles = mergeStyleSets({
     width: 44, height: 6, borderRadius: 3, background: BORD, overflow: 'hidden', display: 'inline-block',
     selectors: { '> span': { display: 'block', height: '100%', borderRadius: 3 } }
   },
-  proposition: { display: 'flex', gap: 8, alignItems: 'baseline', padding: '2px 0' }
+  proposition: { display: 'flex', gap: 8, alignItems: 'baseline', padding: '2px 0' },
+  etapesReprise: { margin: '4px 0 8px', paddingLeft: 20, lineHeight: '1.5', selectors: { '> li': { marginBottom: 6 } } }
 });

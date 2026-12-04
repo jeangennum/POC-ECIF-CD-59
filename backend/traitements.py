@@ -8,6 +8,8 @@ Cycle de vie d'un traitement (identifiant UUID) :
                 depose les resultats, SUPPRIME le fichier source (RGPD)
   etat()      : etat + avancement + synthese (pour la web part)
   fichier()   : telechargement d'un resultat (liste fermee de noms)
+  reintegrer(): depot de l'Excel "a reprendre" complete par l'agent IA ; executer()
+                met alors a jour l'Excel de base et les statistiques du meme traitement
   supprimer() / purger() : effacement a la demande / apres N jours
 
 Stockage : StockageLocal (developpement) ou StockageBlob (Azure Storage).
@@ -268,7 +270,7 @@ class Service:
                     continue
                 if e.get("proprietaire") == utilisateur:
                     etats.append({k: e.get(k) for k in ("id", "fichier", "statut", "cree_le", "termine_le",
-                                                         "options", "resume")})
+                                                         "options", "resume", "reintegration")})
         return sorted(etats, key=lambda e: e.get("cree_le") or "", reverse=True)[:limite]
 
     # ---- analyse (avant traitement) ---------------------------------------------
@@ -300,10 +302,77 @@ class Service:
                            "avancement": {"pourcentage": 0, "etape": "en file d'attente"}})
         return tid
 
+    def reintegrer(self, tid, nom, contenu, utilisateur):
+        """Depot de l'Excel 'a reprendre' complete : le traitement repasse en file."""
+        etat = self.etat(tid, utilisateur)
+        if etat.get("statut") != "termine":
+            raise ErreurUtilisateur("Le traitement doit etre termine avant de reintegrer les corrections.")
+        nom = verifier_fichier(nom, contenu)
+        if Path(nom).suffix.lower() not in (".xlsx", ".xlsm"):
+            raise ErreurUtilisateur("Deposez l'Excel 'a reprendre' complete (.xlsx).")
+        self.s.ecrire(self._cle(tid, f"reprise/{nom}"), contenu)
+        etat.pop("synthese", None)
+        return self._maj(tid, statut="en_attente", operation="reintegration", fichier_reprise=nom,
+                         resume_avant=etat.get("resume"), erreur=None,
+                         avancement={"pourcentage": 0, "etape": "reintegration en file d'attente"})
+
+    def _executer_reintegration(self, tid, etat):
+        self._maj(tid, statut="en_cours", debut_le=maintenant())
+        syn = json.loads(self.s.lire(self._cle(tid, "resultats/synthese.json")))
+        base = syn["fichiers"]["excel"]
+        with tempfile.TemporaryDirectory(prefix="geoc_") as d:
+            d = Path(d)
+            (d / "base").mkdir()
+            entree, reprise = d / "base" / base, d / etat["fichier_reprise"]
+            sortie, avancement = d / "resultats", d / "avancement.json"
+            entree.write_bytes(self.s.lire(self._cle(tid, f"resultats/{base}")))
+            reprise.write_bytes(self.s.lire(self._cle(tid, f"reprise/{etat['fichier_reprise']}")))
+            cmd = [sys.executable, str(chemin_moteur()), str(entree), "--reintegrer", str(reprise),
+                   "--sortie", str(sortie), "--progression", str(avancement)]
+            if etat["options"].get("qpv") and self.qpv:
+                cmd += ["--qpv", str(self.qpv)]
+            ok, texte = self._lancer(tid, cmd, d, avancement)
+            ok = ok and (sortie / "synthese.json").exists()
+            if ok:
+                for f in sortie.iterdir():
+                    if f.is_file() and not f.name.startswith("cache_"):
+                        self.s.ecrire(self._cle(tid, f"resultats/{f.name}"), f.read_bytes())
+        # RGPD : l'Excel depose n'est pas conserve.
+        self.s.supprimer_prefixe(self._cle(tid, "reprise/"))
+        if not ok:
+            # l'Excel de base n'a pas ete modifie : le traitement reste consultable
+            return self._maj(tid, statut="termine", termine_le=maintenant(), operation=None,
+                             resume=etat.get("resume_avant"), avancement={"pourcentage": 100, "etape": "termine"},
+                             erreur_reintegration=(derniere_erreur(texte) or "la reintegration a echoue"))
+        syn = json.loads(self.s.lire(self._cle(tid, "resultats/synthese.json")))
+        return self._maj(tid, statut="termine", termine_le=maintenant(), operation=None,
+                         resume={s["statut"]: s["lignes"] for s in syn["par_statut"]},
+                         reintegration=syn.get("reintegration"), erreur_reintegration=None,
+                         avancement={"pourcentage": 100, "etape": "termine"})
+
+    def _lancer(self, tid, cmd, d, avancement):
+        journal = d / "sortie_moteur.txt"
+        with journal.open("w", encoding="utf-8") as fj:
+            proc = subprocess.Popen(cmd, stdout=fj, stderr=subprocess.STDOUT, cwd=d, env=env_moteur())
+            t0 = time.time()
+            while proc.poll() is None:
+                time.sleep(3)
+                if avancement.exists():
+                    try:
+                        self._maj(tid, avancement=json.loads(avancement.read_text(encoding="utf-8")))
+                    except (ValueError, OSError):
+                        pass
+                if time.time() - t0 > DUREE_MAX_S:
+                    proc.kill()
+        ok = proc.returncode == 0
+        return ok, ("" if ok else journal.read_text(encoding="utf-8", errors="replace"))
+
     def executer(self, tid):
         etat = self._lire_etat(tid)
         if etat["statut"] not in ("en_attente", "en_cours"):
             return etat                       # deja traite (message rejoue)
+        if etat.get("operation") == "reintegration":
+            return self._executer_reintegration(tid, etat)
         o = etat["options"]
         self._maj(tid, statut="en_cours", debut_le=maintenant())
         with tempfile.TemporaryDirectory(prefix="geoc_") as d:
@@ -324,21 +393,8 @@ class Service:
                              ("colonne_commune", "--colonne-commune")):
                 if o.get(cle):
                     cmd += [arg, o[cle]]
-            journal = d / "sortie_moteur.txt"
-            with journal.open("w", encoding="utf-8") as fj:
-                proc = subprocess.Popen(cmd, stdout=fj, stderr=subprocess.STDOUT, cwd=d, env=env_moteur())
-                t0 = time.time()
-                while proc.poll() is None:
-                    time.sleep(3)
-                    if avancement.exists():
-                        try:
-                            self._maj(tid, avancement=json.loads(avancement.read_text(encoding="utf-8")))
-                        except (ValueError, OSError):
-                            pass
-                    if time.time() - t0 > DUREE_MAX_S:
-                        proc.kill()
-            ok = proc.returncode == 0 and (sortie / "synthese.json").exists()
-            texte = "" if ok else journal.read_text(encoding="utf-8", errors="replace")
+            ok, texte = self._lancer(tid, cmd, d, avancement)
+            ok = ok and (sortie / "synthese.json").exists()
             if ok:
                 for f in sortie.iterdir():
                     if f.is_file() and not f.name.startswith("cache_"):
@@ -358,7 +414,8 @@ class Service:
     def fichier(self, tid, nom, utilisateur):
         etat = self.etat(tid, utilisateur)
         f = (etat.get("synthese") or {}).get("fichiers") or {}
-        autorises = {f.get("excel"), f.get("csv_norme"), f.get("geojson"), *(f.get("csv") or [])} - {None}
+        autorises = {f.get("excel"), f.get("csv_norme"), f.get("geojson"), f.get("a_reprendre"),
+                     *(f.get("csv") or [])} - {None}
         if nom not in autorises:
             raise Introuvable(nom)
         return self.s.lire(self._cle(tid, f"resultats/{nom}"))

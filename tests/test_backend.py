@@ -100,6 +100,41 @@ def test_cycle_complet(service):
     assert service.s.lister(f"traitements/{tid}/") == []
 
 
+@pytest.mark.reseau
+def test_reintegration_de_l_excel_a_reprendre(service):
+    tid = appel(service, "POST", "/api/traitements", corps=FICHIER)[1]["id"]
+    assert service.executer(tid)["statut"] == "termine"
+    e = appel(service, "GET", f"/api/traitements/{tid}")[1]
+    avant = e["resume"]
+    nom = e["synthese"]["fichiers"]["a_reprendre"]
+    statut, donnees = appel(service, "GET", f"/api/traitements/{tid}/fichiers/{nom}")
+    assert statut == 200
+    a = pd.read_excel(io.BytesIO(donnees), sheet_name="A reprendre", dtype=str, keep_default_na=False)
+    guy = a["adresse_initiale"].str.contains("Guyemer")
+    a.loc[guy, ["ia_numero", "ia_voie", "ia_confiance"]] = ["305", "Rue Georges Guynemer", "92"]
+    complete = xlsx(a)
+    # Autre utilisateur : refuse ; format non Excel : refuse
+    assert appel(service, "POST", f"/api/traitements/{tid}/reintegration", corps=complete, user=BOB)[0] == 404
+    assert appel(service, "POST", f"/api/traitements/{tid}/reintegration", corps=b"a;b", nom="x.csv")[0] == 400
+    file = []
+    r = appel(service, "POST", f"/api/traitements/{tid}/reintegration", corps=complete, nom="repris.xlsx", file=file)
+    assert r[0] == 202 and file == [tid]
+    etat = service.executer(tid)
+    assert etat["statut"] == "termine", etat.get("erreur_reintegration")
+    assert etat["reintegration"]["appliquees"] == 3
+    assert etat["resume"]["Corrigé par IA"] == avant.get("Corrigé par IA", 0) + 3
+    assert etat["resume_avant"] == avant
+    assert not any("/reprise/" in c for c in service.s.lister(f"traitements/{tid}/"))   # RGPD
+    e = appel(service, "GET", f"/api/traitements/{tid}")[1]
+    assert e["synthese"]["reintegration"]["apres"]["Corrigé par IA"] == 3
+
+
+def test_reintegration_refusee_si_traitement_non_termine(service):
+    tid = appel(service, "POST", "/api/traitements", corps=FICHIER)[1]["id"]
+    r = appel(service, "POST", f"/api/traitements/{tid}/reintegration", corps=FICHIER)
+    assert r[0] == 400 and "termine" in r[1]["erreur"]
+
+
 def test_erreur_moteur_remontee(service):
     tid = appel(service, "POST", "/api/traitements", corps=b"a;b\n1;2\n", nom="sans_adresse.csv")[1]["id"]
     etat = service.executer(tid)

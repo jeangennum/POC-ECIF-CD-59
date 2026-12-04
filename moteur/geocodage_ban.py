@@ -124,6 +124,10 @@ RAYON_VOISIN_KM = 15
 
 # Passe 6 : reprise par IA des adresses non localisees au numero (--ia).
 REPRISE_IA = False
+# Reprise externe (agent IA sur l'Excel "a reprendre") : statuts exportes, et voies BAN
+# proches calculees pour aider l'agent (0 = ne pas les calculer).
+STATUTS_REPRISE = ["À vérifier", "Commune / lieu-dit", "À la rue", "Non localisé"]
+VOIES_REPRISE_MAX = int(os.environ.get("GEOCODAGE_VOIES_REPRISE_MAX", "3000"))
 # Croisement QPV (--qpv contours.geojson) : rayon en metres.
 FICHIER_QPV = None
 RAYON_QPV = 500
@@ -147,10 +151,10 @@ class Avancement:
     """Affiche la progression globale (0 -> 100 %) dans la console."""
     # Poids (en %) de chaque etape dans le traitement d'un onglet.
     ETAPES = [("communes", 8, "verification des communes"), ("structuration", 4, "analyse des adresses"),
-              ("passe1", 33, "passe 1 : geocodage en lot"), ("passe2", 15, "passe 2 : variantes"),
+              ("passe1", 31, "passe 1 : geocodage en lot"), ("passe2", 15, "passe 2 : variantes"),
               ("passe3", 24, "passe 3 : recherche fine"), ("passe4", 4, "passe 4 : communes"),
               ("passe5", 6, "passe 5 : communes voisines"), ("passe6", 4, "passe 6 : reprise IA"),
-              ("restitution", 2, "mise en forme")]
+              ("voies", 2, "voies BAN pour la reprise"), ("restitution", 2, "mise en forme")]
 
     def __init__(self):
         self.total_lignes, self.base, self.lignes = 1, 0, 0
@@ -1866,6 +1870,69 @@ def viabilite(s, prop, b):
     return max(0, min(100, int(round(v))))
 
 
+def decider(exploitable, explication, notees, plus_precis, deja_trouve, validation=""):
+    """Decision sur les propositions notees [(viabilite, prop, b, note)] triees.
+
+    plus_precis(b) : la proposition est au moins aussi precise que le resultat actuel ;
+    deja_trouve(b) : c'est le resultat actuel. validation : "oui" / "non" saisi par
+    l'agent humain dans l'Excel de reprise (vide = regle des seuils).
+    Retour (categorie, texte de decision, b a appliquer ou None)."""
+    validation = norm(validation)
+    if validation in ("NON", "N", "REFUS", "REFUSE", "REJET", "REJETEE"):
+        return "refusee", "refusee par l'agent, resultat non modifie", None
+    if not exploitable:
+        return "inexploitable", "adresse jugee inexploitable" + (f" : {explication}" if explication else ""), None
+    v, prop, b, note = notees[0] if notees else (0, None, None, "")
+    precis = bool(b) and b[0][1] in ("housenumber", "street", "locality")
+    if validation in ("OUI", "O", "VALIDE", "VALIDEE", "OK") and precis and v > 0:
+        if deja_trouve(b):
+            return "confirme", f"confirme le resultat actuel (viabilite {v} %, validee par l'agent)", None
+        return "appliquee", f"appliquee (viabilite {v} %, validee par l'agent)", b
+    second = next((x for x in notees[1:] if x[2] and not (b and x[2][1].get("id") == b[1].get("id"))), None)
+    if second and v >= SEUIL_IA_APPLIQUEE and v - second[0] < ECART_IA_AMBIGU:
+        return "suggestion", (f"ambigue : {v} % et {second[0]} % pour deux adresses differentes, "
+                              f"resultat non modifie, a trancher par l'agent"), None
+    if b and v >= SEUIL_IA_APPLIQUEE and plus_precis(b) and not deja_trouve(b):
+        return "appliquee", f"appliquee (viabilite {v} %), a valider", b
+    if b and v >= SEUIL_IA_APPLIQUEE:
+        return "confirme", f"confirme le resultat actuel (viabilite {v} %)", None
+    if v >= SEUIL_IA_SUGGESTION:
+        return "suggestion", f"suggestion a valider (viabilite {v} %), resultat non modifie", None
+    return "aucune", "aucune proposition viable", None
+
+
+def colonnes_propositions(notees):
+    """Colonnes de restitution proposition_ia / viabilite_ia / explication_ia (1 a 3)."""
+    info = {}
+    for n, (v, prop, b, note) in enumerate(notees[:3], 1):
+        texte = " ".join(x for x in (txt(prop.get("numero")), txt(prop.get("voie")),
+                                     txt(prop.get("lieu_dit")), txt(prop.get("code_postal")),
+                                     txt(prop.get("commune"))) if x)
+        trouve = b[1].get("label") if b else ""
+        sfx = "" if n == 1 else f"_{n}"
+        info[f"proposition_ia{sfx}"] = trouve or texte
+        info[f"viabilite_ia{sfx}"] = v
+        info[f"explication_ia{sfx}"] = txt(prop.get("explication")) + (
+            "" if b else " (non trouvee par la BAN)") + (f" ; {note}" if note else "")
+    return info
+
+
+def noter_propositions(s, propositions):
+    """Chaque proposition est renvoyee a la BAN puis notee ; tri par viabilite."""
+    notees = []
+    for prop in propositions:
+        b, _, note = confirmer_proposition_ia(s, prop)
+        notees.append((viabilite(s, prop, b), prop, b, note))
+    notees.sort(key=lambda x: -x[0])
+    return notees
+
+
+def motif_ia(v, prop, b, note, origine="IA"):
+    (rang, prec, fiab, motif, sim), r, _ = b
+    return (f"adresse corrigee par {origine} (viabilite {v} %, confiance IA {prop['confiance']} %) : "
+            f"{r.get('label')} ; controle BAN : {motif}" + (f" ; {note}" if note else ""))
+
+
 def passe_ia(uniques, resultats):
     """Reprise IA des adresses "a verifier" et "non localisees".
 
@@ -1902,13 +1969,7 @@ def passe_ia(uniques, resultats):
         c = props.get(i)
         if not c:
             return i, None, []
-        s = uniques[ids[i]]
-        notees = []
-        for prop in c["propositions"]:
-            b, s2, note = confirmer_proposition_ia(s, prop)
-            notees.append((viabilite(s, prop, b), prop, b, note))
-        notees.sort(key=lambda x: -x[0])
-        return i, c, notees
+        return i, c, noter_propositions(uniques[ids[i]], c["propositions"])
 
     infos = {}
     nb = Counter()
@@ -1917,48 +1978,18 @@ def passe_ia(uniques, resultats):
             k = ids[i]
             if not c:
                 continue
-            info = {}
-            for n, (v, prop, b, note) in enumerate(notees[:3], 1):
-                texte = " ".join(x for x in (txt(prop.get("numero")), txt(prop.get("voie")),
-                                             txt(prop.get("lieu_dit")), txt(prop.get("code_postal")),
-                                             txt(prop.get("commune"))) if x)
-                trouve = b[1].get("label") if b else ""
-                sfx = "" if n == 1 else f"_{n}"
-                info[f"proposition_ia{sfx}"] = trouve or texte
-                info[f"viabilite_ia{sfx}"] = v
-                info[f"explication_ia{sfx}"] = txt(prop.get("explication")) + (
-                    "" if b else " (non trouvee par la BAN)") + (f" ; {note}" if note else "")
-            if not c["exploitable"]:
-                info["decision_ia"] = "adresse jugee inexploitable" + (
-                    f" : {c['explication']}" if c.get("explication") else "")
-                nb["inexploitable"] += 1
-                infos[k] = info
-                continue
-            v, prop, b, note = notees[0] if notees else (0, None, None, "")
-            ancien = resultats[k][0][0] if resultats[k] else 0
-            second = next((x for x in notees[1:] if x[2] and not (b and x[2][1].get("id") == b[1].get("id"))), None)
-            ambigu = bool(second and v >= SEUIL_IA_APPLIQUEE and v - second[0] < ECART_IA_AMBIGU)
-            if ambigu:
-                info["decision_ia"] = (f"ambigue : {v} % et {second[0]} % pour deux adresses differentes, "
-                                       f"resultat non modifie, a trancher par l'agent")
-                nb["suggestion"] += 1
-            elif b and v >= SEUIL_IA_APPLIQUEE and b[0][0] >= ancien and \
-                    not (resultats[k] and b[1].get("id") and b[1].get("id") == resultats[k][1].get("id")):
+            info = colonnes_propositions(notees)
+            ancien = resultats[k]
+            cat, texte, b = decider(
+                c["exploitable"], c.get("explication"), notees,
+                plus_precis=lambda b: b[0][0] >= (ancien[0][0] if ancien else 0),
+                deja_trouve=lambda b: bool(ancien and b[1].get("id") and b[1].get("id") == ancien[1].get("id")))
+            info["decision_ia"] = texte
+            nb[cat] += 1
+            if b:
+                v, prop, _, note = notees[0]
                 (rang, prec, fiab, motif, sim), r, _ = b
-                motif = (f"adresse corrigee par IA (viabilite {v} %, confiance IA {prop['confiance']} %) : "
-                         f"{r.get('label')} ; controle BAN : {motif}" + (f" ; {note}" if note else ""))
-                resultats[k] = ((rang, prec, "a verifier", motif, sim), r, "6-IA")
-                info["decision_ia"] = f"appliquee (viabilite {v} %), a valider"
-                nb["appliquee"] += 1
-            elif b and v >= SEUIL_IA_APPLIQUEE:
-                info["decision_ia"] = f"confirme le resultat actuel (viabilite {v} %)"
-                nb["confirme"] += 1
-            elif v >= SEUIL_IA_SUGGESTION:
-                info["decision_ia"] = f"suggestion a valider (viabilite {v} %), resultat non modifie"
-                nb["suggestion"] += 1
-            else:
-                info["decision_ia"] = "aucune proposition viable"
-                nb["aucune"] += 1
+                resultats[k] = ((rang, prec, "a verifier", motif_ia(v, prop, b, note), sim), r, "6-IA")
             infos[k] = info
     AVANCEMENT.maj("passe6", len(cibles), len(cibles), force=True)
     journal(f"  -> {nb['appliquee']} appliquees, {nb['suggestion']} suggestions a valider, "
@@ -2158,6 +2189,16 @@ def traiter(df, col_lignes, col_cp, col_insee, col_commune, max_lignes=None):
     # ---- Passe 6 : reprise par IA (optionnelle) ----
     infos_ia = passe_ia(uniques, resultats) if REPRISE_IA else {}
 
+    # ---- Voies BAN proches, pour l'agent IA qui reprendra l'Excel "a reprendre" ----
+    voies_reprise = {}
+    if VOIES_REPRISE_MAX > 0:
+        cibles = [k for k, s in uniques.items() if a_reprendre_ia(s, resultats[k])][:VOIES_REPRISE_MAX]
+        journal(f"Voies BAN proches pour la reprise : {len(cibles)} adresses...")
+        with ThreadPoolExecutor(NB_THREADS) as ex:
+            for no, (k, v) in enumerate(zip(cibles, ex.map(lambda k: voies_connues(uniques[k], 10), cibles)), 1):
+                voies_reprise[k] = " ; ".join(v)
+                AVANCEMENT.maj("voies", no, len(cibles))
+
     # ---- Restitution ----
     journal("Restitution...")
     AVANCEMENT.maj("restitution", 0, 1, force=True)
@@ -2175,6 +2216,8 @@ def traiter(df, col_lignes, col_cp, col_insee, col_commune, max_lignes=None):
             "numero_structure": s["numero"], "voie_structuree": s["voie"],
             "complement_adresse": s["complement"], "commune_deleguee_lieu_dit": s["lieu_dit"],
             "anomalies_structure": "; ".join(s["anomalies"]),
+            "adresse_lue": " | ".join(s["lignes_brutes"]),
+            "voies_ban_proches": voies_reprise.get(k, ""),
         }
         if REPRISE_IA:
             i = infos_ia.get(k, {})
@@ -2323,10 +2366,11 @@ def ecrire(traites, dossier):
                                                                    "strings_to_urls": False}}}
     except ImportError:
         moteur, opts = "openpyxl", {}
-    pris = {"synthese"} | {f.lower() for _, f in STATUTS}
-    complets = []
+    pris = {"synthese", "_onglets"} | {f.lower() for _, f in STATUTS}
+    complets, index_onglets = [], []
     for f, df, res in traites:
-        complet = pd.concat([df, res], axis=1)
+        # Les voies proches ne servent qu'a l'Excel "a reprendre".
+        complet = pd.concat([df, res.drop(columns=["voies_ban_proches"], errors="ignore")], axis=1)
         complets.append((f, complet))
         nom_csv = ouvrir_ecriture(dossier / (f"{base}_geocode.csv" if len(traites) == 1 else
                                              f"{base}_{re.sub(r'[^A-Za-z0-9]+', '_', sans_accents(str(f))).strip('_')}_geocode.csv"))
@@ -2357,8 +2401,18 @@ def ecrire(traites, dossier):
                 sous = sous.drop(columns=["onglet_source"])
             sous.to_excel(w, sheet_name=feuille, index=False)
         # Detail complet, onglet par onglet du fichier d'origine.
-        for f, complet in complets:
-            complet.to_excel(w, sheet_name=nom_onglet("Tout - " + str(f), pris), index=False)
+        for (f, complet), (_, df, _) in zip(complets, traites):
+            feuille = nom_onglet("Tout - " + str(f), pris)
+            complet.to_excel(w, sheet_name=feuille, index=False)
+            index_onglets.append({"feuille": feuille, "onglet": str(f), "colonnes_origine": len(df.columns),
+                                  "fichier": FICHIER_ENTREE.name})
+        # Onglet technique masque : permet de reintegrer les corrections de l'agent IA.
+        pd.DataFrame(index_onglets).to_excel(w, sheet_name="_onglets", index=False)
+        if moteur == "xlsxwriter":
+            w.sheets["_onglets"].hide()
+        else:
+            w.sheets["_onglets"].sheet_state = "hidden"
+    reprise = ecrire_reprise(tous, ouvrir_ecriture(dossier / f"{base}_a_reprendre.xlsx"), moteur, opts)
     geojson = ecrire_geojson(complets, ouvrir_ecriture(dossier / f"{base}_geocode.geojson"))
     resume = {
         "fichier": FICHIER_ENTREE.name, "date": datetime.datetime.now().isoformat(timespec="seconds"),
@@ -2371,7 +2425,8 @@ def ecrire(traites, dossier):
         "motifs": [{"statut": r["statut"], "motif": r["motif"], "lignes": int(r["lignes"])}
                    for _, r in motifs.head(30).iterrows()],
         "fichiers": {"excel": xlsx.name, "csv_norme": csv_norme.name, "geojson": geojson.name,
-                     "csv": [c.name for c in csvs]},
+                     "csv": [c.name for c in csvs], "a_reprendre": reprise[0].name},
+        "a_reprendre": {"lignes": reprise[1], "statuts": STATUTS_REPRISE},
     }
     if FICHIER_QPV and "qpv_situation" in tous.columns:
         resume["qpv_situation"] = {str(k): int(v) for k, v in tous["qpv_situation"].value_counts().items() if k}
@@ -2397,6 +2452,62 @@ def ecrire(traites, dossier):
     resume["a_relire"] = json.loads(revue.to_json(orient="records", force_ascii=False))
     (dossier / "synthese.json").write_text(json.dumps(resume, ensure_ascii=False, indent=1), encoding="utf-8")
     return xlsx, csvs, csv_norme, par_statut, par_onglet
+
+
+COLONNES_AGENT = ["ia_decision", "ia_numero", "ia_voie", "ia_lieu_dit", "ia_complement", "ia_code_postal",
+                  "ia_commune", "ia_confiance", "ia_explication",
+                  "ia2_numero", "ia2_voie", "ia2_lieu_dit", "ia2_complement", "ia2_code_postal", "ia2_commune",
+                  "ia2_confiance", "ia2_explication", "validation_agent"]
+COLONNES_REPRISE = ["onglet", "ligne_excel", "statut", "adresse_initiale", "adresse_lue", "code_postal_utilise",
+                    "code_insee_utilise", "commune_utilisee", "numero_structure", "voie_structuree",
+                    "commune_deleguee_lieu_dit", "complement_adresse", "adresse_geocodee", "qualite_geocodage",
+                    "score_ban", "motif", "voies_ban_proches"]
+LISEZ_MOI = [
+    ("A reprendre", "Une ligne par adresse du fichier d'origine au statut final : " + ", ".join(STATUTS_REPRISE)
+     + ". Seuls les champs d'adresse figurent ici (aucune autre donnee du fichier)."),
+    ("Colonnes A a Q", "Lecture seule : ce que le geocodage a lu et trouve. Ne pas modifier onglet, "
+     "ligne_excel ni adresse_initiale (elles servent a remettre la correction sur la bonne ligne)."),
+    ("voies_ban_proches", "Voies et lieux-dits de la BAN dans la commune, les plus ressemblants a la saisie. "
+     "Reprendre de preference un de ces libelles a l'identique."),
+    ("ia_decision", "'exploitable' si une proposition est faite, 'inexploitable' sinon (adresse vide, "
+     "inconnue, SDF, hors France, sans voie ni lieu identifiable)."),
+    ("ia_numero ... ia_commune", "Proposition principale. Ne jamais inventer un numero absent de l'adresse "
+     "d'origine. Laisser ia_code_postal / ia_commune vides si inchanges."),
+    ("ia_confiance", "Entier de 0 a 100 : probabilite que la proposition designe le lieu voulu."),
+    ("ia2_...", "Seconde proposition, seulement si elle est reellement plausible."),
+    ("validation_agent", "Facultatif, rempli par une personne : 'oui' force l'application si la BAN trouve "
+     "l'adresse, 'non' l'ecarte. Vide : regle des seuils."),
+    ("Reintegration", f"Chaque proposition est renvoyee a la BAN puis notee (taux de viabilite). Appliquee "
+     f"si >= {SEUIL_IA_APPLIQUEE} %, suggestion si >= {SEUIL_IA_SUGGESTION} %, ambigue si deux propositions "
+     f"a moins de {ECART_IA_AMBIGU} points. Les coordonnees ne viennent jamais de ce fichier."),
+]
+
+
+def ecrire_reprise(tous, chemin, moteur="openpyxl", opts=None):
+    """Excel des adresses a reprendre par l'agent IA (statuts finaux non reussis).
+    Retour (chemin, nombre de lignes)."""
+    sous = tous[tous["statut"].isin(STATUTS_REPRISE)].copy()
+    for c in COLONNES_REPRISE:
+        if c not in sous.columns:
+            sous[c] = ""
+    ordre = {s: i for i, s in enumerate(STATUTS_REPRISE)}
+    sous = sous.assign(_o=sous["statut"].map(ordre)).sort_values(["_o", "onglet", "ligne_excel"], kind="stable")
+    sous = sous[COLONNES_REPRISE].reset_index(drop=True)
+    for c in COLONNES_AGENT:
+        sous[c] = ""
+    with pd.ExcelWriter(chemin, engine=moteur, **(opts or {})) as w:
+        neutraliser(sous).to_excel(w, sheet_name="A reprendre", index=False)
+        pd.DataFrame(LISEZ_MOI, columns=["element", "explication"]).to_excel(w, sheet_name="Lisez-moi", index=False)
+        if moteur == "xlsxwriter":
+            ws = w.sheets["A reprendre"]
+            ws.freeze_panes(1, 4)
+            ws.autofilter(0, 0, len(sous), len(sous.columns) - 1)
+            ws.set_column(0, len(COLONNES_REPRISE) - 1, 18)
+            ws.set_column(len(COLONNES_REPRISE), len(sous.columns) - 1, 16,
+                          w.book.add_format({"bg_color": "#FFF7D6"}))
+            w.sheets["Lisez-moi"].set_column(0, 0, 26)
+            w.sheets["Lisez-moi"].set_column(1, 1, 120)
+    return chemin, int(len(sous))
 
 
 def ecrire_geojson(complets, chemin):
@@ -2426,6 +2537,204 @@ def ecrire_geojson(complets, chemin):
     chemin.write_text(json.dumps({"type": "FeatureCollection", "features": entites}, ensure_ascii=False),
                       encoding="utf-8")
     return chemin
+
+
+# =============================================================================
+# REINTEGRATION DES CORRECTIONS DE L'AGENT IA (Excel "a reprendre" complete)
+# =============================================================================
+# L'agent IA (Copilot Studio...) remplit les colonnes ia_* de l'Excel "a reprendre".
+# Rien n'est pris tel quel : chaque proposition est renvoyee a la BAN, notee
+# (taux de viabilite), puis appliquee ou laissee en suggestion selon les seuils.
+# L'Excel de base (onglets par statut, synthese, CSV, GeoJSON) est regenere.
+
+RANG_QUALITE = {"non localisé": 0, "à la commune": 1, "au lieu-dit": 2, "à la rue": 3, "à l'adresse": 4}
+
+
+def _cellule(v):
+    if v is None or (isinstance(v, float) and math.isnan(v)):
+        return ""
+    if isinstance(v, float) and v.is_integer():
+        return str(int(v))
+    return txt(v)
+
+
+def lire_base(fichier_base):
+    """Classeur produit par le moteur -> (nom du fichier source, [(onglet, df_origine, res)])."""
+    classeur = pd.read_excel(fichier_base, sheet_name=None, dtype=object, keep_default_na=False)
+    index = classeur.get("_onglets")
+    if index is not None and len(index):
+        lignes = [(txt(r["feuille"]), txt(r["onglet"]), int(r["colonnes_origine"]), txt(r.get("fichier")))
+                  for _, r in index.iterrows()]
+    else:   # classeur plus ancien : on retrouve la limite par la colonne ligne_excel
+        lignes = []
+        for feuille, d in classeur.items():
+            if feuille.startswith("Tout - "):
+                cols = list(d.columns)
+                n = next((i for i in range(len(cols) - 1) if cols[i] == "ligne_excel" and cols[i + 1] == "statut"),
+                         None)
+                if n is not None:
+                    lignes.append((feuille, feuille[7:], n, ""))
+    if not lignes:
+        raise ValueError("Ce classeur n'est pas un resultat du geocodage (onglets 'Tout - ...' introuvables).")
+    traites, fichier = [], ""
+    for feuille, onglet, n, nom in lignes:
+        complet = classeur[feuille]
+        df, res = complet.iloc[:, :n].copy(), complet.iloc[:, n:].copy()
+        # pandas renomme "x" en "x.1" si le fichier d'origine avait deja une colonne "x"
+        res.columns = [re.sub(r"\.\d+$", "", str(c)) for c in res.columns]
+        res = res.drop(columns=["statut"], errors="ignore")
+        traites.append((onglet, df, res))
+        fichier = fichier or nom
+    if not fichier:
+        syn = classeur.get("Synthese")
+        fichier = Path(txt(syn.iloc[0, 0])).name if syn is not None and len(syn) else ""
+    return fichier, traites
+
+
+def lire_reprise(fichier_reprise):
+    """Excel 'a reprendre' complete -> {(onglet, ligne_excel): ligne}."""
+    classeur = pd.read_excel(fichier_reprise, sheet_name=None, dtype=object, keep_default_na=False)
+    feuille = next((f for f in classeur if norm(f) == "A REPRENDRE"), next(iter(classeur)))
+    d = classeur[feuille]
+    d.columns = [txt(c).strip().lower() for c in d.columns]
+    manque = {"onglet", "ligne_excel", "ia_voie"} - set(d.columns)
+    if manque:
+        raise ValueError(f"Excel de reprise invalide : colonnes manquantes {', '.join(sorted(manque))}.")
+    lignes = {}
+    for _, r in d.iterrows():
+        ligne = {c: _cellule(v) for c, v in r.items()}
+        lignes[(ligne["onglet"], ligne["ligne_excel"])] = ligne
+    return lignes
+
+
+def propositions_agent(ligne):
+    """Colonnes ia_* / ia2_* / ia3_* -> correction au format de l'IA."""
+    props = []
+    for pre in ("ia", "ia2", "ia3"):
+        p = {k: ligne.get(f"{pre}_{k}", "") for k in
+             ("numero", "voie", "lieu_dit", "complement", "code_postal", "commune", "confiance", "explication")}
+        if not (p["voie"] or p["lieu_dit"]):
+            continue
+        try:
+            p["confiance"] = max(0, min(100, int(round(float(str(p["confiance"]).replace("%", "").replace(",", "."))))))
+        except ValueError:
+            p["confiance"] = {"HAUTE": 90, "MOYENNE": 65, "BASSE": 40}.get(norm(p["confiance"]), 50)
+        props.append(p)
+    decision = norm(ligne.get("ia_decision", ""))
+    exploitable = bool(props) and not decision.startswith("INEXPLOITABLE")
+    return {"exploitable": exploitable, "explication": ligne.get("ia_explication", ""), "propositions": props,
+            "inexploitable": decision.startswith("INEXPLOITABLE")}
+
+
+def reintegrer(fichier_base, fichier_reprise, dossier, referentiel_qpv=None):
+    """Applique l'Excel 'a reprendre' complete a l'Excel de base et regenere les resultats."""
+    global FICHIER_ENTREE, REPRISE_IA
+    nom_source, traites = lire_base(fichier_base)
+    FICHIER_ENTREE = Path(nom_source or re.sub(r"_geocode$", "", Path(fichier_base).stem) + ".xlsx")
+    reprise = lire_reprise(fichier_reprise)
+    avant = Counter()
+    for _, _, res in traites:
+        avant.update(statut(res))
+    a_traiter, voies, non_retrouvees = [], {}, 0
+    index = {}
+    for n, (onglet, df, res) in enumerate(traites):
+        for c in COLONNES_IA + ["voies_ban_proches"]:
+            if c not in res.columns:
+                res[c] = ""
+        res = res.astype(object)        # colonnes texte vides : pandas 3 les type "str"
+        traites[n] = (onglet, df, res)
+        for i, le in zip(res.index, res["ligne_excel"]):
+            index[(onglet, _cellule(le))] = (n, i)
+    for cle, ligne in reprise.items():
+        if cle not in index:
+            non_retrouvees += 1
+            continue
+        n, i = index[cle]
+        res = traites[n][2]
+        if ligne.get("adresse_initiale") and norm(ligne["adresse_initiale"]) != norm(_cellule(res.at[i, "adresse_initiale"])):
+            non_retrouvees += 1      # ligne deplacee ou fichier d'un autre traitement : on ne touche a rien
+            continue
+        if ligne.get("voies_ban_proches"):
+            voies[(n, i)] = ligne["voies_ban_proches"]
+        c = propositions_agent(ligne)
+        if c["propositions"] or c["inexploitable"] or ligne.get("validation_agent"):
+            a_traiter.append((n, i, ligne, c))
+    journal(f"Reintegration : {len(reprise)} lignes dans l'Excel de reprise, {len(a_traiter)} avec une "
+            f"proposition de l'agent, {non_retrouvees} non retrouvees dans l'Excel de base.")
+
+    def evaluer_ligne(item):
+        n, i, ligne, c = item
+        res = traites[n][2]
+        lignes_adresse = [x.strip() for x in _cellule(res.at[i, "adresse_lue"]).split(" | ")] \
+            if "adresse_lue" in res.columns and _cellule(res.at[i, "adresse_lue"]) else \
+            [x.strip() for x in _cellule(res.at[i, "adresse_initiale"]).split(" | ")]
+        s = structurer(lignes_adresse, _cellule(res.at[i, "code_postal_utilise"]),
+                       _cellule(res.at[i, "code_insee_utilise"]), _cellule(res.at[i, "commune_utilisee"]))
+        return item, noter_propositions(s, c["propositions"]) if c["exploitable"] else []
+
+    nb = Counter()
+    AVANCEMENT.pct = 5
+    AVANCEMENT.ecrire_fichier("reintegration : controle BAN des propositions", 0, len(a_traiter), force=True)
+    with ThreadPoolExecutor(NB_THREADS) as ex:
+        for no, ((n, i, ligne, c), notees) in enumerate(ex.map(evaluer_ligne, a_traiter), 1):
+            res = traites[n][2]
+            q_ancien = _cellule(res.at[i, "qualite_geocodage"])
+            id_ancien = _cellule(res.at[i, "id_ban"])
+            cat, texte, b = decider(
+                c["exploitable"], c["explication"], notees,
+                plus_precis=lambda b: RANG_QUALITE[QUALITE[b[0][1]]] >= RANG_QUALITE.get(q_ancien, 0),
+                deja_trouve=lambda b: bool(id_ancien and b[1].get("id") == id_ancien),
+                validation=ligne.get("validation_agent", ""))
+            for col, val in {**{c2: "" for c2 in COLONNES_IA}, **colonnes_propositions(notees),
+                             "decision_ia": texte}.items():
+                res.at[i, col] = val
+            nb[cat] += 1
+            if b:
+                v, prop, _, note = notees[0]
+                (rang, prec, fiab, motif, sim), r, _ = b
+                lon, lat = r.get("lon"), r.get("lat")
+                x, y = vers_lambert93(lon, lat)
+                maj = {"hors_departement": "", "adresse_geocodee": r.get("label"), "type_ban": r.get("type"),
+                       "score_ban": round(r.get("score") or 0, 3), "similarite_voie": sim,
+                       "qualite_geocodage": QUALITE[prec], "fiabilite": "a verifier",
+                       "motif": motif_ia(v, prop, b, note, "l'agent IA"), "passe": "6-IA",
+                       "code_insee_ban": r.get("citycode"), "id_ban": r.get("id"),
+                       "longitude_wgs84": lon, "latitude_wgs84": lat, "x_l93": x, "y_l93": y}
+                for col, val in maj.items():
+                    if col in res.columns:
+                        res.at[i, col] = val
+            if no % 20 == 0:
+                AVANCEMENT.pct = 5 + 85 * no / max(len(a_traiter), 1)
+                AVANCEMENT.ecrire_fichier("reintegration : controle BAN des propositions", no, len(a_traiter))
+    for (n, i), v in voies.items():
+        traites[n][2].at[i, "voies_ban_proches"] = v
+    if referentiel_qpv is not None:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import qpv  # noqa: E402
+        for _, _, res in traites:
+            qpv.enrichir(res, referentiel_qpv, RAYON_QPV)
+    journal(f"  -> {nb['appliquee']} appliquees, {nb['suggestion']} suggestions, {nb['confirme']} confirmations, "
+            f"{nb['refusee']} refusees par l'agent, {nb['aucune']} sans proposition viable, "
+            f"{nb['inexploitable']} inexploitables.")
+    REPRISE_IA = True
+    AVANCEMENT.pct = 92
+    AVANCEMENT.ecrire_fichier("mise a jour de l'Excel de base et des statistiques", force=True)
+    sortie = ecrire(traites, Path(dossier))
+    apres = Counter()
+    for _, _, res in traites:
+        apres.update(res["statut"])
+    syn_json = Path(dossier) / "synthese.json"
+    resume = json.loads(syn_json.read_text(encoding="utf-8"))
+    resume["reintegration"] = {
+        "date": datetime.datetime.now().isoformat(timespec="seconds"),
+        "fichier_reprise": Path(fichier_reprise).name, "lignes_reprise": len(reprise),
+        "avec_proposition": len(a_traiter), "non_retrouvees": non_retrouvees,
+        "appliquees": nb["appliquee"], "suggestions": nb["suggestion"], "confirmations": nb["confirme"],
+        "refusees": nb["refusee"], "sans_proposition": nb["aucune"], "inexploitables": nb["inexploitable"],
+        "avant": {st: int(avant.get(st, 0)) for st, _ in STATUTS},
+        "apres": {st: int(apres.get(st, 0)) for st, _ in STATUTS}}
+    syn_json.write_text(json.dumps(resume, ensure_ascii=False, indent=1), encoding="utf-8")
+    return sortie, resume["reintegration"]
 
 # =============================================================================
 # MAIN
@@ -2506,6 +2815,8 @@ def main():
     ap.add_argument("--colonne-cp", default=None)
     ap.add_argument("--colonne-insee", default=None)
     ap.add_argument("--colonne-commune", default=None)
+    ap.add_argument("--reintegrer", default=None, metavar="A_REPRENDRE.xlsx",
+                    help="fichier = Excel de base (resultat) ; applique l'Excel 'a reprendre' complete par l'agent IA")
     # Dans un Notebook (ArcGIS Pro, Jupyter), on ignore les arguments du noyau.
     a = ap.parse_args([] if "ipykernel" in sys.modules else None)
     FICHIER_ENTREE = Path(a.fichier)
@@ -2515,6 +2826,24 @@ def main():
     API = a.api
     if a.analyse:
         analyser(FICHIER_ENTREE, a.feuille, a.analyse)
+        return
+    if a.reintegrer:
+        FICHIER_QPV = a.qpv or FICHIER_QPV
+        dossier = Path(a.sortie) if a.sortie else FICHIER_ENTREE.resolve().parent
+        dossier.mkdir(parents=True, exist_ok=True)
+        FICHIER_JOURNAL = dossier / "traitement_geocodage.log"
+        if a.progression:
+            AVANCEMENT.fichier = Path(a.progression)
+        ref = None
+        if FICHIER_QPV:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            import qpv  # noqa: E402
+            ref = qpv.ReferentielQPV(FICHIER_QPV, vers_lambert93)
+        (xlsx, *_), bilan = reintegrer(FICHIER_ENTREE, Path(a.reintegrer), dossier, ref)
+        journal("Statuts avant -> apres : " + " ; ".join(
+            f"{st} {bilan['avant'][st]} -> {bilan['apres'][st]}" for st, _ in STATUTS))
+        journal(f"TRAITEMENT TERMINE : {xlsx}")
+        AVANCEMENT.ecrire_fichier("termine", force=True, termine=True)
         return
     REPRISE_IA = REPRISE_IA or a.ia
     FICHIER_QPV = a.qpv or FICHIER_QPV
