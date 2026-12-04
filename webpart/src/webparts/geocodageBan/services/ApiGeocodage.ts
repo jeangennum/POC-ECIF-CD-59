@@ -94,7 +94,34 @@ export interface ISynthese {
   reintegration?: IReintegration;
 }
 
-export type Statut = 'en_attente' | 'en_cours' | 'termine' | 'erreur';
+export type Statut = 'en_attente' | 'en_cours' | 'termine' | 'erreur' | 'annule';
+
+/** Étape du moteur, pour la liste détaillée de l'avancement. */
+export interface IEtapeAvancement {
+  code: string;
+  libelle: string;
+  etat: 'fait' | 'en_cours' | 'a_venir' | 'sans objet';
+  elements?: number | null;
+  unite: string;
+}
+
+export interface IAvancement {
+  pourcentage: number;
+  etape: string;
+  onglet?: string;
+  no_onglet?: number;
+  nb_onglets?: number;
+  /** Éléments traités / à traiter dans l'étape en cours, et leur unité (adresses, requêtes…). */
+  fait?: number;
+  total?: number;
+  unite?: string;
+  lignes?: number;
+  /** Adresses distinctes déjà trouvées à l'adresse dans l'onglet en cours. */
+  trouvees?: number | null;
+  etapes?: IEtapeAvancement[];
+  ecoule_s?: number;
+  reste_s?: number | null;
+}
 
 export interface IEtat {
   id: string;
@@ -103,7 +130,9 @@ export interface IEtat {
   cree_le: string;
   termine_le?: string;
   options: Record<string, unknown>;
-  avancement?: { pourcentage: number; etape: string; onglet?: string; reste_s?: number | null };
+  avancement?: IAvancement;
+  /** Le serveur ne donne plus de nouvelles (redémarrage…) : à arrêter puis relancer. */
+  interrompu?: boolean;
   resume?: Record<string, number>;
   erreur?: string;
   synthese?: ISynthese;
@@ -180,6 +209,11 @@ export class ApiGeocodage {
   public async historique(): Promise<IEtat[]> {
     const r = await this.appel<{ traitements: IEtat[] }>('/api/traitements', { method: 'GET' });
     return r.traitements;
+  }
+
+  /** Arrête un traitement en attente ou en cours (le moteur est arrêté sous 3 s). */
+  public annuler(id: string): Promise<IEtat> {
+    return this.appel<IEtat>(`/api/traitements/${id}/annulation`, { method: 'POST' });
   }
 
   public supprimer(id: string): Promise<void> {

@@ -77,5 +77,39 @@ export const styles = mergeStyleSets({
     selectors: { '> span': { display: 'block', height: '100%', borderRadius: 3 } }
   },
   proposition: { display: 'flex', gap: 8, alignItems: 'baseline', padding: '2px 0' },
-  etapesReprise: { margin: '4px 0 8px', paddingLeft: 20, lineHeight: '1.5', selectors: { '> li': { marginBottom: 6 } } }
+  etapesReprise: { margin: '4px 0 8px', paddingLeft: 20, lineHeight: '1.5', selectors: { '> li': { marginBottom: 6 } } },
+  // --- Avancement ---
+  avancement: { display: 'flex', flexDirection: 'column', gap: 8, maxWidth: 760 },
+  avancementEntete: { display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 16 },
+  avancementFichier: { fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+  avancementPct: { fontSize: 28, fontWeight: 600, fontVariantNumeric: 'tabular-nums', color: '#0f6cbd' },
+  piste: { height: 10, borderRadius: 5, background: '#edebe9', overflow: 'hidden' },
+  remplissage: {
+    height: '100%', borderRadius: 5, background: '#0f6cbd', transition: 'width 1.8s linear',
+    '@media (prefers-reduced-motion: reduce)': { transition: 'none' }
+  },
+  attente: {
+    background: 'repeating-linear-gradient(135deg, #c7e0f4 0 10px, #deecf9 10px 20px)',
+    backgroundSize: '28px 100%'
+  },
+  avancementLigne: {
+    display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '2px 16px',
+    fontVariantNumeric: 'tabular-nums'
+  },
+  listeEtapes: {
+    listStyle: 'none', margin: '6px 0 4px', padding: '10px 14px', border: `1px solid ${BORD}`, borderRadius: 8,
+    display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(320px, 1fr))', gap: '4px 24px', fontSize: 13,
+    lineHeight: '1.6', fontVariantNumeric: 'tabular-nums'
+  },
+  symbole: { display: 'inline-block', width: 18, fontWeight: 600 },
+  etape_fait: { color: TEXTE, selectors: { '> span:first-child': { color: '#107c10' } } },
+  etape_en_cours: { fontWeight: 600, color: '#0f6cbd' },
+  etape_a_venir: { color: TEXTE_2 },
+  etape_sans_objet: { color: '#8a8886' },
+  boutonArret: {
+    color: '#a4262c', borderColor: '#a4262c',
+    selectors: { ':hover': { color: '#fff', background: '#a4262c', borderColor: '#a4262c' },
+      ':hover .ms-Button-icon': { color: '#fff' }, '.ms-Button-icon': { color: '#a4262c' } }
+  },
+  lienAction: { marginLeft: 10, fontSize: 13 }
 });

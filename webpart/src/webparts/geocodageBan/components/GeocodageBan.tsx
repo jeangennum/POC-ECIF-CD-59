@@ -1,11 +1,12 @@
 import * as React from 'react';
 import {
   Checkbox, DefaultButton, Dropdown, type IDropdownOption, Link, MessageBar, MessageBarType,
-  PrimaryButton, ProgressIndicator, Spinner, SpinnerSize, Stack, Text
+  PrimaryButton, Spinner, SpinnerSize, Stack, Text
 } from '@fluentui/react';
 import {
   type ApiGeocodage, type IAnalyse, type IColonnesDetectees, type IEtat, type IOngletAnalyse
 } from '../services/ApiGeocodage';
+import { Avancement } from './Avancement';
 import { Resultats } from './Resultats';
 import { styles } from './styles';
 
@@ -27,11 +28,22 @@ function message(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
-function duree(s: number | null | undefined): string {
-  if (s === null || s === undefined) {
-    return '';
+const EN_COURS = ['en_attente', 'en_cours'];
+
+/** Libellé court de l'état d'un traitement dans « Mes traitements récents ». */
+function libelleHistorique(h: IEtat): string {
+  if (h.statut === 'termine' && h.resume) {
+    const total = Object.keys(h.resume).reduce((n: number, k: string) => n + (h.resume?.[k] ?? 0), 0);
+    return `${h.resume["Réussi à l'adresse"] ?? 0} / ${total} à l'adresse`;
   }
-  return s < 60 ? 'moins d’une minute' : `environ ${Math.round(s / 60)} min`;
+  if (h.interrompu) {
+    return 'interrompu (serveur redémarré)';
+  }
+  if (h.statut === 'en_cours') {
+    const p = Math.floor(h.avancement?.pourcentage ?? 0);
+    return `${h.operation === 'reintegration' ? 'réintégration' : 'en cours'} · ${p} %`;
+  }
+  return { en_attente: 'en file d’attente', erreur: 'échec', annule: 'arrêté', termine: 'terminé' }[h.statut] ?? h.statut;
 }
 
 export default function GeocodageBan(props: IGeocodageBanProps): React.ReactElement {
@@ -47,6 +59,7 @@ export default function GeocodageBan(props: IGeocodageBanProps): React.ReactElem
   const [etat, setEtat] = React.useState<IEtat | undefined>();
   const [historique, setHistorique] = React.useState<IEtat[]>([]);
   const [survol, setSurvol] = React.useState<boolean>(false);
+  const [info, setInfo] = React.useState<string>('');
   const entree = React.useRef<HTMLInputElement>(null);
 
   const chargerHistorique = React.useCallback(async (): Promise<void> => {
@@ -66,7 +79,44 @@ export default function GeocodageBan(props: IGeocodageBanProps): React.ReactElem
     }
   }, [etape, chargerHistorique]);
 
-  // Suivi du traitement en cours (toutes les 3 s).
+  // Historique rafraîchi toutes les 5 s tant qu'un traitement y est en cours.
+  const actifs = historique.some(h => EN_COURS.indexOf(h.statut) >= 0 && !h.interrompu);
+  React.useEffect(() => {
+    if (etape !== 'depot' || !actifs) {
+      return undefined;
+    }
+    const m = window.setInterval(() => { chargerHistorique().catch(() => undefined); }, 5000);
+    return () => window.clearInterval(m);
+  }, [etape, actifs, chargerHistorique]);
+
+  const arreter = async (id: string): Promise<void> => {
+    if (!api) {
+      return;
+    }
+    try {
+      const e = await api.annuler(id);
+      setInfo(e.statut === 'termine'
+        ? 'Réintégration arrêtée : l’Excel de base et les statistiques sont inchangés.'
+        : `Traitement de ${e.fichier} arrêté.`);
+      await chargerHistorique();
+    } catch (err) {
+      setErreur(message(err));
+    }
+  };
+
+  const retirer = async (id: string): Promise<void> => {
+    if (!api) {
+      return;
+    }
+    try {
+      await api.supprimer(id);
+      await chargerHistorique();
+    } catch (err) {
+      setErreur(message(err));
+    }
+  };
+
+  // Suivi du traitement en cours (toutes les 2 s).
   React.useEffect(() => {
     if (etape !== 'traitement' || !etat || !api) {
       return undefined;
@@ -81,6 +131,9 @@ export default function GeocodageBan(props: IGeocodageBanProps): React.ReactElem
         setEtat(e);
         if (e.statut === 'termine') {
           setEtape('resultat');
+        } else if (e.statut === 'annule') {
+          setInfo(`Traitement de ${e.fichier} arrêté.`);
+          setEtape('depot');
         } else if (e.statut === 'erreur') {
           setErreur(`Le traitement a échoué : ${e.erreur ?? 'erreur inconnue'}`);
           setEtape('depot');
@@ -90,7 +143,7 @@ export default function GeocodageBan(props: IGeocodageBanProps): React.ReactElem
           setErreur(message(err));
         }
       });
-    }, 3000);
+    }, 2000);
     return () => {
       actif = false;
       window.clearInterval(minuterie);
@@ -158,9 +211,11 @@ export default function GeocodageBan(props: IGeocodageBanProps): React.ReactElem
     try {
       const e = await api.etat(id);
       setEtat(e);
-      setEtape(e.statut === 'termine' ? 'resultat' : e.statut === 'erreur' ? 'depot' : 'traitement');
+      setEtape(e.statut === 'termine' ? 'resultat' : EN_COURS.indexOf(e.statut) >= 0 ? 'traitement' : 'depot');
       if (e.statut === 'erreur') {
         setErreur(`Ce traitement a échoué : ${e.erreur ?? ''}`);
+      } else if (e.statut === 'annule') {
+        setInfo('Ce traitement a été arrêté : redéposez le fichier pour le relancer.');
       }
     } catch (err) {
       setErreur(message(err));
@@ -173,6 +228,7 @@ export default function GeocodageBan(props: IGeocodageBanProps): React.ReactElem
     setAnalyse(undefined);
     setEtat(undefined);
     setErreur('');
+    setInfo('');
   };
 
   if (!api) {
@@ -194,6 +250,9 @@ export default function GeocodageBan(props: IGeocodageBanProps): React.ReactElem
         <MessageBar messageBarType={MessageBarType.error} onDismiss={() => setErreur('')} isMultiline>
           {erreur}
         </MessageBar>
+      )}
+      {info && (
+        <MessageBar messageBarType={MessageBarType.info} onDismiss={() => setInfo('')}>{info}</MessageBar>
       )}
 
       {etape === 'depot' && (
@@ -221,10 +280,16 @@ export default function GeocodageBan(props: IGeocodageBanProps): React.ReactElem
                     <Link onClick={() => { ouvrir(h.id).catch(() => undefined); }}>{h.fichier}</Link>
                     <span className={styles.discret}>
                       {' · '}{new Date(h.cree_le).toLocaleString('fr-FR', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' })}
-                      {' · '}{h.statut === 'termine' && h.resume
-                        ? `${h.resume["Réussi à l'adresse"] ?? 0} / ${Object.keys(h.resume).reduce((n: number, k: string) => n + (h.resume?.[k] ?? 0), 0)} à l'adresse`
-                        : { en_attente: 'en attente', en_cours: 'en cours', erreur: 'échec', termine: 'terminé' }[h.statut]}
+                      {' · '}{libelleHistorique(h)}
                     </span>
+                    {EN_COURS.indexOf(h.statut) >= 0 && (
+                      <Link className={styles.lienAction} aria-label={`Arrêter le traitement de ${h.fichier}`}
+                        onClick={() => { arreter(h.id).catch(() => undefined); }}>Arrêter</Link>
+                    )}
+                    {(h.statut === 'annule' || h.statut === 'erreur') && (
+                      <Link className={styles.lienAction} aria-label={`Retirer ${h.fichier} de la liste`}
+                        onClick={() => { retirer(h.id).catch(() => undefined); }}>Retirer</Link>
+                    )}
                   </li>
                 ))}
               </ul>
@@ -281,17 +346,20 @@ export default function GeocodageBan(props: IGeocodageBanProps): React.ReactElem
       )}
 
       {etape === 'traitement' && etat && (
-        <Stack tokens={{ childrenGap: 12 }}>
-          <ProgressIndicator
-            label={`${etat.fichier} — ${Math.round(etat.avancement?.pourcentage ?? 0)} %`}
-            description={`${etat.avancement?.etape ?? ''}${etat.avancement?.reste_s ? ` · reste ${duree(etat.avancement.reste_s)}` : ''}`}
-            percentComplete={Math.max(0.02, (etat.avancement?.pourcentage ?? 0) / 100)} />
-          <Text className={styles.discret}>
-            Vous pouvez fermer cette page : le traitement continue sur le serveur et vous le retrouverez dans
-            « Mes traitements récents ».
-          </Text>
-          <div><DefaultButton text="Retour" onClick={recommencer} /></div>
-        </Stack>
+        <Avancement etat={etat} onRetour={recommencer} onArreter={async () => {
+          try {
+            const e = await api.annuler(etat.id);
+            if (e.statut === 'termine') {
+              setEtat(await api.etat(etat.id));
+              setEtape('resultat');
+            } else {
+              recommencer();
+              setInfo(`Traitement de ${e.fichier} arrêté.`);
+            }
+          } catch (err) {
+            setErreur(message(err));
+          }
+        }} />
       )}
 
       {etape === 'resultat' && etat?.synthese && (

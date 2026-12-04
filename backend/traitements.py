@@ -10,6 +10,7 @@ Cycle de vie d'un traitement (identifiant UUID) :
   fichier()   : telechargement d'un resultat (liste fermee de noms)
   reintegrer(): depot de l'Excel "a reprendre" complete par l'agent IA ; executer()
                 met alors a jour l'Excel de base et les statistiques du meme traitement
+  annuler()   : arret a la demande (le sous-processus moteur est tue, rien n'est conserve)
   supprimer() / purger() : effacement a la demande / apres N jours
 
 Stockage : StockageLocal (developpement) ou StockageBlob (Azure Storage).
@@ -36,6 +37,10 @@ TAILLE_MAX = int(os.environ.get("GEOCODAGE_TAILLE_MAX_MO", "50")) * 1024 * 1024
 DUREE_CONSERVATION_JOURS = int(os.environ.get("GEOCODAGE_CONSERVATION_JOURS", "30"))
 DUREE_MAX_S = int(os.environ.get("GEOCODAGE_DUREE_MAX_S", str(4 * 3600)))
 RE_ID = re.compile(r"^[0-9a-f]{32}$")
+# Un traitement "en cours" dont le serveur n'a pas donne signe de vie depuis ce delai est
+# considere comme interrompu (redemarrage de la Function, depassement de memoire...).
+SILENCE_MAX_S = int(os.environ.get("GEOCODAGE_SILENCE_MAX_S", "600"))
+EN_COURS = ("en_attente", "en_cours")
 
 
 class ErreurUtilisateur(ValueError):
@@ -253,6 +258,7 @@ class Service:
         etat = self._lire_etat(tid)
         if etat.get("proprietaire") != utilisateur:
             raise Introuvable(tid)        # meme reponse que "n'existe pas"
+        etat["interrompu"] = interrompu(etat)
         if etat.get("statut") == "termine" and "synthese" not in etat:
             try:
                 etat["synthese"] = json.loads(self.s.lire(self._cle(tid, "resultats/synthese.json")))
@@ -269,8 +275,10 @@ class Service:
                 except Exception:
                     continue
                 if e.get("proprietaire") == utilisateur:
-                    etats.append({k: e.get(k) for k in ("id", "fichier", "statut", "cree_le", "termine_le",
-                                                         "options", "resume", "reintegration")})
+                    etats.append({**{k: e.get(k) for k in ("id", "fichier", "statut", "cree_le", "termine_le",
+                                                            "options", "resume", "reintegration", "operation",
+                                                            "avancement")},
+                                  "interrompu": interrompu(e)})
         return sorted(etats, key=lambda e: e.get("cree_le") or "", reverse=True)[:limite]
 
     # ---- analyse (avant traitement) ---------------------------------------------
@@ -313,11 +321,42 @@ class Service:
         self.s.ecrire(self._cle(tid, f"reprise/{nom}"), contenu)
         etat.pop("synthese", None)
         return self._maj(tid, statut="en_attente", operation="reintegration", fichier_reprise=nom,
-                         resume_avant=etat.get("resume"), erreur=None,
+                         resume_avant=etat.get("resume"), erreur=None, annule=None, vu_le=maintenant(),
                          avancement={"pourcentage": 0, "etape": "reintegration en file d'attente"})
 
+    def _demarrer(self, tid):
+        """Passe en cours, sauf si le traitement a ete arrete entre-temps (None)."""
+        with self.verrou:
+            etat = self._lire_etat(tid)
+            if etat.get("statut") not in EN_COURS or etat.get("annule"):
+                return None
+            etat.update(statut="en_cours", debut_le=maintenant(), vu_le=maintenant())
+            self._ecrire_etat(etat)
+            return etat
+
+    def annuler(self, tid, utilisateur):
+        """Arret demande par l'utilisateur. Le processus qui execute le traitement le voit
+        a son prochain point de controle (3 s au plus) et tue le moteur. Un traitement
+        interrompu (serveur redemarre) est simplement marque comme arrete."""
+        etat = self.etat(tid, utilisateur)
+        if etat.get("statut") not in EN_COURS:
+            raise ErreurUtilisateur("Ce traitement n'est plus en cours.")
+        if etat.get("operation") == "reintegration":
+            # l'Excel de base n'est pas modifie : le traitement redevient consultable
+            etat = self._maj(tid, statut="termine", operation=None, annule=True, resume=etat.get("resume_avant"),
+                             avancement={"pourcentage": 100, "etape": "termine"},
+                             erreur_reintegration="réintégration arrêtée à votre demande")
+            self.s.supprimer_prefixe(self._cle(tid, "reprise/"))
+        else:
+            etat = self._maj(tid, statut="annule", annule=True, termine_le=maintenant(),
+                             avancement={**(etat.get("avancement") or {}), "etape": "arrêté à votre demande"})
+            self.s.supprimer_prefixe(self._cle(tid, "entree/"))      # RGPD
+        etat.pop("proprietaire", None)
+        return etat
+
     def _executer_reintegration(self, tid, etat):
-        self._maj(tid, statut="en_cours", debut_le=maintenant())
+        if not self._demarrer(tid):
+            return self._lire_etat(tid)
         syn = json.loads(self.s.lire(self._cle(tid, "resultats/synthese.json")))
         base = syn["fichiers"]["excel"]
         with tempfile.TemporaryDirectory(prefix="geoc_") as d:
@@ -332,6 +371,9 @@ class Service:
             if etat["options"].get("qpv") and self.qpv:
                 cmd += ["--qpv", str(self.qpv)]
             ok, texte = self._lancer(tid, cmd, d, avancement)
+            if texte == ANNULE:
+                self.s.supprimer_prefixe(self._cle(tid, "reprise/"))
+                return self._lire_etat(tid)
             ok = ok and (sortie / "synthese.json").exists()
             if ok:
                 for f in sortie.iterdir():
@@ -357,14 +399,23 @@ class Service:
             t0 = dernier = time.time()
             while proc.poll() is None:
                 time.sleep(0.5)                 # fin detectee au plus vite
-                if time.time() - dernier < 3:   # avancement publie toutes les 3 s
+                if time.time() - dernier < 3:   # avancement publie (et arret verifie) toutes les 3 s
                     continue
                 dernier = time.time()
+                champs = {"vu_le": maintenant()}
                 if avancement.exists():
                     try:
-                        self._maj(tid, avancement=json.loads(avancement.read_text(encoding="utf-8")))
+                        champs["avancement"] = json.loads(avancement.read_text(encoding="utf-8"))
                     except (ValueError, OSError):
                         pass
+                with self.verrou:
+                    etat = self._lire_etat(tid)
+                    if etat.get("annule"):
+                        proc.kill()
+                        proc.wait()
+                        return False, ANNULE
+                    etat.update(champs)
+                    self._ecrire_etat(etat)
                 if time.time() - t0 > DUREE_MAX_S:
                     proc.kill()
         ok = proc.returncode == 0
@@ -377,7 +428,8 @@ class Service:
         if etat.get("operation") == "reintegration":
             return self._executer_reintegration(tid, etat)
         o = etat["options"]
-        self._maj(tid, statut="en_cours", debut_le=maintenant())
+        if not self._demarrer(tid):
+            return self._lire_etat(tid)       # arrete avant d'avoir commence
         with tempfile.TemporaryDirectory(prefix="geoc_") as d:
             d = Path(d)
             entree, sortie, avancement = d / etat["fichier"], d / "resultats", d / "avancement.json"
@@ -397,6 +449,9 @@ class Service:
                 if o.get(cle):
                     cmd += [arg, o[cle]]
             ok, texte = self._lancer(tid, cmd, d, avancement)
+            if texte == ANNULE:
+                self.s.supprimer_prefixe(self._cle(tid, "entree/"))
+                return self._lire_etat(tid)
             ok = ok and (sortie / "synthese.json").exists()
             if ok:
                 for f in sortie.iterdir():
@@ -437,6 +492,26 @@ class Service:
                     self.s.supprimer_prefixe(cle.rsplit("/", 1)[0] + "/")
                     n += 1
         return n
+
+
+ANNULE = "__annule__"
+
+
+def interrompu(etat):
+    """Vrai si un traitement en cours ne donne plus signe de vie (serveur redemarre...)."""
+    if etat.get("statut") == "en_cours":
+        vu = etat.get("vu_le") or etat.get("debut_le") or etat.get("cree_le")
+        limite = SILENCE_MAX_S
+    elif etat.get("statut") == "en_attente":
+        vu = etat.get("vu_le") or etat.get("cree_le")
+        limite = DUREE_MAX_S                 # file d'attente : un traitement long peut preceder
+    else:
+        return False
+    try:
+        age = (datetime.datetime.now(datetime.timezone.utc) - datetime.datetime.fromisoformat(vu)).total_seconds()
+    except (TypeError, ValueError):
+        return False
+    return age > limite
 
 
 def derniere_erreur(texte):

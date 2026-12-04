@@ -146,3 +146,44 @@ def test_purge(service):
     tid = appel(service, "POST", "/api/traitements", corps=FICHIER)[1]["id"]
     assert service.purger(jours=30) == 0
     assert service.purger(jours=-1) == 1 and service.s.lister(f"traitements/{tid}/") == []
+
+
+def test_arret_avant_demarrage(service):
+    tid = appel(service, "POST", "/api/traitements", corps=FICHIER)[1]["id"]
+    assert appel(service, "POST", f"/api/traitements/{tid}/annulation", user=BOB)[0] == 404
+    statut, etat = appel(service, "POST", f"/api/traitements/{tid}/annulation")
+    assert statut == 200 and etat["statut"] == "annule"
+    assert not service.s.lister(f"traitements/{tid}/entree/")        # fichier source efface
+    assert service.executer(tid)["statut"] == "annule"               # message de file rejoue : rien
+    assert appel(service, "POST", f"/api/traitements/{tid}/annulation")[0] == 400
+
+
+def test_arret_pendant_le_traitement(service, monkeypatch):
+    """Le moteur est tue au point de controle suivant l'arret."""
+    import threading
+    import time
+    import traitements
+    tid = appel(service, "POST", "/api/traitements", corps=FICHIER)[1]["id"]
+    lent = RACINE / "tests" / "_moteur_lent.py"
+    lent.write_text("import time\nwhile True:\n    time.sleep(1)\n", encoding="utf-8")
+    monkeypatch.setattr(traitements, "chemin_moteur", lambda: lent)
+    try:
+        fil = threading.Thread(target=service.executer, args=(tid,))
+        t0 = time.time()
+        fil.start()
+        while service._lire_etat(tid)["statut"] != "en_cours":
+            time.sleep(0.1)
+        assert appel(service, "GET", "/api/traitements")[1]["traitements"][0]["interrompu"] is False
+        assert appel(service, "POST", f"/api/traitements/{tid}/annulation")[1]["statut"] == "annule"
+        fil.join(10)
+        assert not fil.is_alive() and time.time() - t0 < 10
+        assert service._lire_etat(tid)["statut"] == "annule"
+    finally:
+        lent.unlink()
+
+
+def test_traitement_interrompu_detecte(service):
+    tid = appel(service, "POST", "/api/traitements", corps=FICHIER)[1]["id"]
+    service._maj(tid, statut="en_cours", vu_le="2026-01-01T00:00:00+00:00")
+    assert appel(service, "GET", f"/api/traitements/{tid}")[1]["interrompu"] is True
+    assert appel(service, "POST", f"/api/traitements/{tid}/annulation")[1]["statut"] == "annule"

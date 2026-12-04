@@ -42,7 +42,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 print("Chargement des modules (pandas)...", flush=True)
 import pandas as pd  # noqa: E402
@@ -150,13 +150,26 @@ FICHIER_JOURNAL = None
 
 
 class Avancement:
-    """Affiche la progression globale (0 -> 100 %) dans la console."""
-    # Poids (en %) de chaque etape dans le traitement d'un onglet.
-    ETAPES = [("communes", 8, "verification des communes"), ("structuration", 4, "analyse des adresses"),
-              ("passe1", 31, "passe 1 : geocodage en lot"), ("passe2", 15, "passe 2 : variantes"),
-              ("passe3", 24, "passe 3 : recherche fine"), ("passe4", 4, "passe 4 : communes"),
-              ("passe5", 6, "passe 5 : communes voisines"), ("passe6", 4, "passe 6 : reprise IA"),
-              ("voies", 2, "voies BAN pour la reprise"), ("restitution", 2, "mise en forme")]
+    """Progression globale (0 -> 100 %) : console et fichier JSON (--progression, web part).
+
+    Le pourcentage suit le TRAVAIL reel et non un decoupage fixe par etape : chaque etape
+    pese (nombre d'elements a traiter) x (duree moyenne d'un element, mesuree sur la
+    Geoplateforme a 40 req/s). Les etapes pas encore commencees sont estimees d'apres le
+    nombre d'adresses encore non trouvees, et l'estimation est remplacee par le compte
+    reel des que l'etape demarre. Le temps restant suit la vitesse observee."""
+    # code, libelle, secondes par element, unite affichee
+    ETAPES = [("communes", "Vérification des communes", 0.25, "requêtes"),
+              ("structuration", "Analyse des adresses", 0.004, "lignes"),
+              ("passe1", "Passe 1 : géocodage en lot", 0.005, "adresses"),
+              ("passe2", "Passe 2 : variantes d'écriture", 0.008, "requêtes"),
+              ("passe3", "Passe 3 : recherche fine", 0.07, "adresses"),
+              ("types", "Contrôle des types de voie", 0.15, "adresses"),
+              ("passe4", "Passe 4 : centre de commune", 0.09, "adresses"),
+              ("passe5", "Passe 5 : communes voisines", 0.3, "adresses"),
+              ("passe6", "Passe 6 : reprise par IA", 0.6, "adresses"),
+              ("voies", "Voies BAN proches pour l'agent IA", 0.15, "adresses"),
+              ("restitution", "Mise en forme des résultats", 0.0015, "lignes")]
+    PART_ECRITURE = 3.0     # % reserves a l'ecriture finale des fichiers (tous onglets)
 
     def __init__(self):
         self.total_lignes, self.base, self.lignes = 1, 0, 0
@@ -164,6 +177,113 @@ class Avancement:
         self.pct = 0.0
         self.fichier = None        # suivi JSON (--progression)
         self.dernier_fichier = 0.0
+        self.no_onglet, self.nb_onglets = 0, 1
+        self.ia, self.voies_max = False, 0
+        self._reset_onglet()
+
+    def _reset_onglet(self):
+        self.unites = {}           # etape -> nombre reel d'elements (etape commencee)
+        self.prevu = {}            # etape -> nombre prevu (etape a venir)
+        self.restants = None       # adresses pas encore trouvees a l'adresse
+        self.trouvees = None
+        self.courante, self.fait, self.total = None, 0, 0
+
+    # ---- estimation --------------------------------------------------------------
+    def _estimation(self, code):
+        if code in self.prevu:
+            return self.prevu[code]
+        n = self.lignes
+        # Estimations volontairement prudentes (plutot trop que pas assez) : la barre peut
+        # accelerer en fin de traitement, mais ne reste pas figee.
+        r = self.restants if self.restants is not None else 0.5 * n
+        est = {"communes": 0.05 * n, "structuration": n, "passe1": n, "passe2": 2.5 * r, "passe3": 0.9 * r, "types": 0.1 * r,
+               "passe4": 0.2 * r, "passe5": 0.2 * r, "passe6": 0.4 * r if self.ia else 0,
+               "voies": min(0.4 * r, self.voies_max), "restitution": n}
+        return est[code]
+
+    def _fraction_onglet(self):
+        """Part du travail de l'onglet deja faite (0-1), en secondes estimees."""
+        if not self.courante:
+            return 0.0
+        codes = [e[0] for e in self.ETAPES]
+        k = codes.index(self.courante)
+        fait = total = 0.0
+        for j, (code, _, cout, _) in enumerate(self.ETAPES):
+            if j < k:
+                s = cout * self.unites.get(code, 0)        # etape passee (0 si sautee)
+                fait += s
+            elif j == k:
+                s = cout * max(self.total, 1)
+                fait += cout * min(self.fait, self.total)
+            else:
+                s = cout * self._estimation(code)
+            total += s
+        return fait / total if total else 0.0
+
+    def _recalculer(self):
+        lignes = (self.base + self.lignes * self._fraction_onglet()) / self.total_lignes
+        pct = (100 - self.PART_ECRITURE) * lignes
+        self.pct = max(self.pct, min(pct, 100 - self.PART_ECRITURE))   # jamais en arriere
+
+    # ---- API appelee par le moteur ---------------------------------------------------
+    def debut(self, total_lignes, nb_onglets=1):
+        self.total_lignes, self.t0, self.nb_onglets = max(total_lignes, 1), time.time(), max(nb_onglets, 1)
+
+    def onglet_debut(self, nom, n):
+        self.onglet, self.lignes = nom, n
+        self.no_onglet += 1
+        self._reset_onglet()
+
+    def onglet_fin(self):
+        self.base += self.lignes
+        self.lignes = 0
+        self._reset_onglet()
+
+    def prevoir(self, etape, unites):
+        """Nombre d'elements connu a l'avance pour une etape a venir."""
+        self.prevu[etape] = unites
+
+    def bilan(self, restants, trouvees=None):
+        """Adresses encore non trouvees apres une passe (affine l'estimation des suivantes)."""
+        self.restants = restants
+        if trouvees is not None:
+            self.trouvees = trouvees
+
+    def phase(self, libelle, pct, fait=0, total=0, force=True):
+        """Phase hors geocodage (reintegration, ecriture des fichiers) : pourcentage direct."""
+        self.pct = max(self.pct, min(pct, 99.5))
+        self.courante, self.fait, self.total = None, fait, total
+        self.ecrire_fichier(libelle, fait, total, force)
+
+    def effacer(self):
+        if self.affiche:
+            sys.stdout.write("\r" + " " * 118 + "\r")
+            self.affiche = False
+
+    def _reste_s(self):
+        ecoule = time.time() - self.t0
+        if self.pct < 3 or ecoule < 10:
+            return None                    # trop tot pour une estimation fiable
+        return round(ecoule * (100 - self.pct) / self.pct)
+
+    def _etapes_json(self):
+        if not self.courante:
+            return []
+        codes = [e[0] for e in self.ETAPES]
+        k = codes.index(self.courante)
+        out = []
+        for j, (code, libelle, _, unite) in enumerate(self.ETAPES):
+            if code == "passe6" and not self.ia or code == "voies" and not self.voies_max:
+                continue
+            if j < k:
+                etat = "fait" if self.unites.get(code) else "sans objet"
+            elif j == k:
+                etat = "en_cours"
+            else:
+                etat = "a_venir"
+            out.append({"code": code, "libelle": libelle, "etat": etat,
+                        "elements": self.unites.get(code) if j <= k else None, "unite": unite})
+        return out
 
     def ecrire_fichier(self, libelle, fait=0, total=0, force=False, termine=False):
         if not self.fichier:
@@ -172,45 +292,36 @@ class Avancement:
         if not force and maintenant - self.dernier_fichier < 1.0:
             return
         self.dernier_fichier = maintenant
-        ecoule = maintenant - self.t0
+        unite = next((e[3] for e in self.ETAPES if e[0] == self.courante), "")
         etat = {"pourcentage": 100.0 if termine else round(self.pct, 1), "etape": libelle,
-                "onglet": self.onglet, "fait": fait, "total": total, "ecoule_s": round(ecoule),
-                "reste_s": round(ecoule * (100 - self.pct) / self.pct) if self.pct >= 2 and not termine else None}
+                "onglet": self.onglet, "no_onglet": self.no_onglet, "nb_onglets": self.nb_onglets,
+                "fait": fait, "total": total, "unite": unite,
+                "lignes": self.total_lignes, "trouvees": self.trouvees,
+                "etapes": [] if termine else self._etapes_json(),
+                "ecoule_s": round(maintenant - self.t0),
+                "reste_s": None if termine else self._reste_s(),
+                "maj": maintenant}
         tmp = self.fichier.with_suffix(".tmp")
         tmp.write_text(json.dumps(etat, ensure_ascii=False), encoding="utf-8")
         tmp.replace(self.fichier)
 
-    def debut(self, total_lignes):
-        self.total_lignes, self.t0 = max(total_lignes, 1), time.time()
-
-    def onglet_debut(self, nom, n):
-        self.onglet, self.lignes = nom, n
-
-    def onglet_fin(self):
-        self.base += self.lignes
-        self.lignes = 0
-
-    def effacer(self):
-        if self.affiche:
-            sys.stdout.write("\r" + " " * 118 + "\r")
-            self.affiche = False
-
     def maj(self, etape, fait=0, total=1, force=False):
-        noms = [e[0] for e in self.ETAPES]
-        k = noms.index(etape)
-        cumul = sum(e[1] for e in self.ETAPES[:k])
-        frac = (cumul + self.ETAPES[k][1] * min(fait / max(total, 1), 1)) / 100
-        pct = 100 * (self.base + self.lignes * frac) / self.total_lignes
-        self.pct = max(self.pct, min(pct, 100))
-        self.ecrire_fichier(self.ETAPES[k][2], fait, total, force)
+        if etape != self.courante:
+            force = True                   # nouvelle etape : publiee tout de suite
+        self.courante, self.fait, self.total = etape, fait, total
+        self.unites[etape] = total
+        self.prevu.pop(etape, None)
+        self._recalculer()
+        libelle = next(e[1] for e in self.ETAPES if e[0] == etape)
+        self.ecrire_fichier(libelle, fait, total, force)
         maintenant = time.time()
         if not force and maintenant - self.dernier < 0.5:
             return
         self.dernier = maintenant
-        ecoule = maintenant - self.t0
-        reste = f" reste ~{(ecoule * (100 - self.pct) / self.pct) / 60:.0f} min" if self.pct >= 2 else ""
+        reste = self._reste_s()
+        reste = f" reste ~{reste / 60:.0f} min" if reste else ""
         barre = "#" * int(self.pct / 5) + "." * (20 - int(self.pct / 5))
-        texte = (f"[{barre}] {self.pct:5.1f} %  {self.onglet[:20]} | {self.ETAPES[k][2]} "
+        texte = (f"[{barre}] {self.pct:5.1f} %  {self.onglet[:20]} | {libelle} "
                  f"{fait}/{total}{reste}")
         sys.stdout.write("\r" + texte[:118].ljust(118))
         sys.stdout.flush()
@@ -2100,6 +2211,7 @@ def traiter(df, col_lignes, col_cp, col_insee, col_commune, max_lignes=None):
         resultats[k] = meilleur(s, [(rep.get(i, resultat_vide()), s["numero"], s["voie"], "1-CSV")])
     restants = [k for k in a_geocoder if not est_final(resultats[k])]
     journal(f"  -> {len(a_geocoder) - len(restants)} fiables a l'adresse, {len(restants)} a relancer.")
+    AVANCEMENT.bilan(len(restants), len(a_geocoder) - len(restants))
 
     # ---- Passe 2 : variantes en CSV ----
     reqs, meta = [], {}
@@ -2109,6 +2221,7 @@ def traiter(df, col_lignes, col_cp, col_insee, col_commune, max_lignes=None):
             reqs.append({"id": rid, "q": q, "citycode": ins or ""})
             meta[rid] = (k, n, v, f"2-{nom}")
     journal(f"Passe 2 (CSV, variantes) : {len(reqs)} requetes pour {len(restants)} adresses...")
+    AVANCEMENT.maj("passe2", 0, len(reqs), force=True)
     sans_filtre = [r for r in reqs if not r["citycode"]]
     avec_filtre = [r for r in reqs if r["citycode"]]
     rep = {}
@@ -2122,6 +2235,8 @@ def traiter(df, col_lignes, col_cp, col_insee, col_commune, max_lignes=None):
         resultats[k] = meilleur(s, cand) or resultats[k]
     restants = [k for k in a_geocoder if not est_final(resultats[k])]
     journal(f"  -> reste {len(restants)} adresses non fiables a l'adresse.")
+    AVANCEMENT.bilan(len(restants), len(a_geocoder) - len(restants))
+    AVANCEMENT.prevoir("passe3", len(restants))
 
     # ---- Passe 3 : JSON multi-candidats ----
     journal(f"Passe 3 (JSON, 10 candidats, housenumber puis voie / lieu-dit) : {len(restants)} adresses...")
@@ -2151,11 +2266,16 @@ def traiter(df, col_lignes, col_cp, col_insee, col_commune, max_lignes=None):
         return k, meilleur(s, cand)
 
     with ThreadPoolExecutor(NB_THREADS) as ex:
-        for no, (k, b) in enumerate(ex.map(passe3, restants), 1):
+        # ordre d'achevement (et non d'envoi) : le compteur avance sans a-coups
+        for no, fut in enumerate(as_completed([ex.submit(passe3, k) for k in restants]), 1):
+            k, b = fut.result()
             resultats[k] = b
             AVANCEMENT.maj("passe3", no, len(restants))
             if no % 1000 == 0:
                 journal(f"  {no}/{len(restants)}")
+
+    non_trouvees = sum(1 for k in uniques if not est_final(resultats[k]))
+    AVANCEMENT.bilan(non_trouvees, len(uniques) - non_trouvees)
 
     # ---- Type de voie errone : "PLACE DE LA VICTOIRE" -> "6 Rue de la Victoire" ----
     # Accepte seulement si la voie du fichier n'existe pas dans la commune et
@@ -2188,8 +2308,11 @@ def traiter(df, col_lignes, col_cp, col_insee, col_commune, max_lignes=None):
                  f"dans la commune, numero present")
         return k, ((rang, prec, "fiable", motif, sim), r, passe)
 
+    AVANCEMENT.maj("types", 0, len(a_corriger), force=True)
     with ThreadPoolExecutor(NB_THREADS) as ex:
-        for k, b in ex.map(corriger_type, a_corriger):
+        for no, fut in enumerate(as_completed([ex.submit(corriger_type, k) for k in a_corriger]), 1):
+            k, b = fut.result()
+            AVANCEMENT.maj("types", no, len(a_corriger))
             if b:
                 resultats[k] = b
 
@@ -2246,7 +2369,8 @@ def traiter(df, col_lignes, col_cp, col_insee, col_commune, max_lignes=None):
         return k, None
 
     with ThreadPoolExecutor(NB_THREADS) as ex:
-        for no, (k, b) in enumerate(ex.map(passe5, voisins), 1):
+        for no, fut in enumerate(as_completed([ex.submit(passe5, k) for k in voisins]), 1):
+            k, b = fut.result()
             AVANCEMENT.maj("passe5", no, len(voisins))
             if b:
                 resultats[k] = b
@@ -2266,7 +2390,7 @@ def traiter(df, col_lignes, col_cp, col_insee, col_commune, max_lignes=None):
 
     # ---- Restitution ----
     journal("Restitution...")
-    AVANCEMENT.maj("restitution", 0, 1, force=True)
+    AVANCEMENT.maj("restitution", 0, len(df), force=True)
     # Departements "normaux" du fichier (>= 10 % des lignes) : un resultat
     # ailleurs est signale (Paris, Pas-de-Calais, Corse... dans un fichier du Nord).
     deps = Counter(s["insee"][:2] for s in struct if s["insee"])
@@ -2738,8 +2862,7 @@ def reintegrer(fichier_base, fichier_reprise, dossier, referentiel_qpv=None):
         return item, noter_propositions(s, c["propositions"]) if c["exploitable"] else []
 
     nb = Counter()
-    AVANCEMENT.pct = 5
-    AVANCEMENT.ecrire_fichier("reintegration : controle BAN des propositions", 0, len(a_traiter), force=True)
+    AVANCEMENT.phase("Réintégration : contrôle BAN des propositions de l'agent", 5, 0, len(a_traiter))
     with ThreadPoolExecutor(NB_THREADS) as ex:
         for no, ((n, i, ligne, c), notees) in enumerate(ex.map(evaluer_ligne, a_traiter), 1):
             res = traites[n][2]
@@ -2768,9 +2891,8 @@ def reintegrer(fichier_base, fichier_reprise, dossier, referentiel_qpv=None):
                 for col, val in maj.items():
                     if col in res.columns:
                         res.at[i, col] = val
-            if no % 20 == 0:
-                AVANCEMENT.pct = 5 + 85 * no / max(len(a_traiter), 1)
-                AVANCEMENT.ecrire_fichier("reintegration : controle BAN des propositions", no, len(a_traiter))
+            AVANCEMENT.phase("Réintégration : contrôle BAN des propositions de l'agent",
+                             5 + 85 * no / max(len(a_traiter), 1), no, len(a_traiter), force=False)
     for (n, i), v in voies.items():
         traites[n][2].at[i, "voies_ban_proches"] = v
     if referentiel_qpv is not None:
@@ -2782,8 +2904,7 @@ def reintegrer(fichier_base, fichier_reprise, dossier, referentiel_qpv=None):
             f"{nb['refusee']} refusees par l'agent, {nb['aucune']} sans proposition viable, "
             f"{nb['inexploitable']} inexploitables.")
     REPRISE_IA = True
-    AVANCEMENT.pct = 92
-    AVANCEMENT.ecrire_fichier("mise a jour de l'Excel de base et des statistiques", force=True)
+    AVANCEMENT.phase("Mise à jour de l'Excel de base et des statistiques", 92)
     sortie = ecrire(traites, Path(dossier))
     apres = Counter()
     for _, _, res in traites:
@@ -2947,7 +3068,8 @@ def main():
     tableaux = lire_tableau(FICHIER_ENTREE, a.feuille)
     traites = []
     onglets = onglets_a_traiter(tableaux)
-    AVANCEMENT.debut(sum(min(len(df), a.max or len(df)) for _, df in onglets))
+    AVANCEMENT.debut(sum(min(len(df), a.max or len(df)) for _, df in onglets), len(onglets))
+    AVANCEMENT.ia, AVANCEMENT.voies_max = REPRISE_IA, VOIES_REPRISE_MAX
     for feuille, df in onglets:
         journal(f"===== Onglet {feuille!r} ({len(df)} lignes) =====")
         if a.max:
@@ -2973,11 +3095,12 @@ def main():
         if referentiel_qpv:
             qpv.enrichir(res, referentiel_qpv, RAYON_QPV)
         traites.append((feuille, df, res))
-        AVANCEMENT.maj("restitution", 1, 1, force=True)
+        AVANCEMENT.maj("restitution", len(df), len(df), force=True)
         AVANCEMENT.onglet_fin()
         journal("Synthese de l'onglet :\n" + synthese(res).to_string(index=False))
         cache_fichier.write_text(json.dumps(CACHE_JSON, ensure_ascii=False), encoding="utf-8")
     journal("Ecriture des fichiers...")
+    AVANCEMENT.phase("Écriture de l'Excel, des CSV et du GeoJSON", 100 - AVANCEMENT.PART_ECRITURE)
     xlsx, csvs, csv2, par_statut, par_onglet = ecrire(traites, dossier)
     journal("Synthese par onglet :\n" + par_onglet.to_string(index=False))
     journal("Synthese globale :\n" + par_statut.to_string(index=False))
